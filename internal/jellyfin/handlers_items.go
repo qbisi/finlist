@@ -580,11 +580,147 @@ func (s *Server) handleQueryItems(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Failed to build items")
 		return
 	}
+
+	if len(filter.IDs) > 0 {
+		found := make(map[string]struct{}, len(dtos))
+		for _, dto := range dtos {
+			found[dto.Id] = struct{}{}
+		}
+		seenReq := make(map[string]struct{}, len(filter.IDs))
+		reqOrder := make([]string, 0, len(filter.IDs))
+		missing := make([]string, 0, len(filter.IDs))
+		for _, rawID := range filter.IDs {
+			norm := db.NormalizeID(rawID)
+			if norm == "" {
+				continue
+			}
+			if _, dup := seenReq[norm]; dup {
+				continue
+			}
+			seenReq[norm] = struct{}{}
+			reqOrder = append(reqOrder, norm)
+			if _, ok := found[norm]; !ok {
+				missing = append(missing, norm)
+			}
+		}
+
+		if extra := s.lookupFallbackItemsByIDs(r.Context(), missing, filter.IncludeTypes, filter.ExcludeTypes); len(extra) > 0 {
+			itemsTotal := total
+			total += len(extra)
+			startIdx := max(0, filter.StartIndex)
+			if filter.SortBy == "" && startIdx == 0 && (filter.Limit <= 0 || len(dtos)+len(extra) <= filter.Limit) {
+				byID := make(map[string]BaseItemDto, len(dtos)+len(extra))
+				for _, dto := range dtos {
+					byID[dto.Id] = dto
+				}
+				for _, dto := range extra {
+					byID[dto.Id] = dto
+				}
+				ordered := make([]BaseItemDto, 0, len(byID))
+				for _, id := range reqOrder {
+					if dto, ok := byID[id]; ok {
+						ordered = append(ordered, dto)
+					}
+				}
+				dtos = ordered
+			} else {
+				extraStart := max(0, startIdx-itemsTotal)
+				if extraStart < len(extra) {
+					dtos = append(dtos, extra[extraStart:]...)
+				}
+				if filter.Limit > 0 && len(dtos) > filter.Limit {
+					dtos = dtos[:filter.Limit]
+				}
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, QueryResult[BaseItemDto]{
 		Items:            dtos,
 		TotalRecordCount: total,
 		StartIndex:       max(0, filter.StartIndex),
 	})
+}
+
+func matchesItemTypeFilter(itemType string, includeTypes, excludeTypes []string) bool {
+	if len(includeTypes) > 0 {
+		matched := false
+		for _, t := range includeTypes {
+			if strings.EqualFold(strings.TrimSpace(t), itemType) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	for _, t := range excludeTypes {
+		if strings.EqualFold(strings.TrimSpace(t), itemType) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) lookupFallbackItemsByIDs(ctx context.Context, ids []string, includeTypes, excludeTypes []string) []BaseItemDto {
+	if len(ids) == 0 {
+		return nil
+	}
+
+	resolved := make(map[string]BaseItemDto, len(ids))
+	remaining := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		remaining[id] = struct{}{}
+	}
+
+	// Fallback 1: Library (CollectionFolder)
+	if matchesItemTypeFilter("CollectionFolder", includeTypes, excludeTypes) {
+		for id := range remaining {
+			if lib, err := s.store.GetLibrary(ctx, id); err == nil {
+				resolved[id] = s.buildLibraryViewDto(*lib)
+				delete(remaining, id)
+			}
+		}
+	}
+
+	// Fallback 2: Genre
+	if len(remaining) > 0 && matchesItemTypeFilter("Genre", includeTypes, excludeTypes) {
+		if genres, err := s.store.ListGenres(ctx, ""); err == nil {
+			for _, g := range genres {
+				gid := db.NormalizeID(g.ID)
+				if _, ok := remaining[gid]; ok {
+					resolved[gid] = s.buildGenreDto(g)
+					delete(remaining, gid)
+				}
+			}
+		}
+	}
+
+	// Fallback 3: Person
+	if len(remaining) > 0 && matchesItemTypeFilter("Person", includeTypes, excludeTypes) {
+		if people, err := s.store.ListPeople(ctx, "", "", 0); err == nil {
+			for _, p := range people {
+				pid := db.NormalizeID(p.ID)
+				if _, ok := remaining[pid]; ok {
+					resolved[pid] = s.buildPersonDto(p)
+					delete(remaining, pid)
+				}
+			}
+		}
+	}
+
+	if len(resolved) == 0 {
+		return nil
+	}
+
+	out := make([]BaseItemDto, 0, len(resolved))
+	for _, id := range ids {
+		if dto, ok := resolved[id]; ok {
+			out = append(out, dto)
+		}
+	}
+	return out
 }
 
 func (s *Server) handleGetItem(w http.ResponseWriter, r *http.Request) {

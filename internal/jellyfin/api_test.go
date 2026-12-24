@@ -1772,3 +1772,161 @@ func TestAdminMountsAPI189CloudHotActivation(t *testing.T) {
 		t.Fatalf("expected /189 to list files immediately without restart, got %+v err=%v", objs, err)
 	}
 }
+
+func TestGetItemsByIDsLibraryAndFallbacks(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	store, err := db.Open(filepath.Join(tmpDir, "finlist.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	adminHash, err := HashPassword("adminpw")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	adminUser, err := store.EnsureUser(ctx, "admin", adminHash, true)
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+
+	libs, err := store.SyncLibraries(ctx, []db.Library{
+		{Name: "Movies", CollectionType: "movies", VFSPaths: []string{"/local"}},
+		{Name: "TV Shows", CollectionType: "tvshows", VFSPaths: []string{"/local"}},
+	})
+	if err != nil {
+		t.Fatalf("SyncLibraries: %v", err)
+	}
+	moviesLib := libs[0]
+
+	movieID := db.DeterministicID("movie", "dune")
+	if err := store.UpsertItem(ctx, db.Item{
+		ID:          movieID,
+		LibraryID:   moviesLib.ID,
+		ParentID:    moviesLib.ID,
+		Type:        "Movie",
+		Name:        "Dune",
+		SortName:    "Dune",
+		Year:        2021,
+		DateCreated: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("UpsertItem: %v", err)
+	}
+	if err := store.ReplaceItemGenres(ctx, movieID, []string{"Sci-Fi"}); err != nil {
+		t.Fatalf("ReplaceItemGenres: %v", err)
+	}
+	if err := store.ReplaceItemPeople(ctx, movieID, []db.Person{
+		{Name: "Denis Villeneuve", Type: "Director", TMDBID: "137427", SortOrder: 0},
+	}); err != nil {
+		t.Fatalf("ReplaceItemPeople: %v", err)
+	}
+
+	genres, err := store.ListGenres(ctx, "")
+	if err != nil || len(genres) != 1 {
+		t.Fatalf("ListGenres: %+v err=%v", genres, err)
+	}
+	genreID := db.NormalizeID(genres[0].ID)
+
+	people, err := store.ListPeople(ctx, "", "", 0)
+	if err != nil || len(people) != 1 {
+		t.Fatalf("ListPeople: %+v err=%v", people, err)
+	}
+	personID := db.NormalizeID(people[0].ID)
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			Listen:     "127.0.0.1:0",
+			ServerName: "finlist-ids-test",
+			DataDir:    tmpDir,
+			CacheDir:   filepath.Join(tmpDir, "cache"),
+		},
+	}
+	srv, err := NewServer(cfg, store, vfs.NewEmpty(), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Authenticate to get access token.
+	loginBody, _ := json.Marshal(map[string]string{"Username": "admin", "Pw": "adminpw"})
+	loginResp, err := http.Post(ts.URL+"/Users/AuthenticateByName", "application/json", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	var auth AuthenticationResult
+	if err := json.NewDecoder(loginResp.Body).Decode(&auth); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	_ = loginResp.Body.Close()
+
+	getQueryResult := func(reqPath string) QueryResult[BaseItemDto] {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, ts.URL+reqPath, nil)
+		if err != nil {
+			t.Fatalf("NewRequest %s: %v", reqPath, err)
+		}
+		req.Header.Set("X-Emby-Token", auth.AccessToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s: %v", reqPath, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("GET %s status = %d body=%s", reqPath, resp.StatusCode, string(raw))
+		}
+		var qr QueryResult[BaseItemDto]
+		if err := json.NewDecoder(resp.Body).Decode(&qr); err != nil {
+			t.Fatalf("decode %s: %v", reqPath, err)
+		}
+		return qr
+	}
+
+	// 1. Direct library lookup (exact jellyfin-vue #/library/<libraryId> request) + hyphenated + legacy path.
+	for _, reqPath := range []string{
+		"/Items?ids=" + moviesLib.ID,
+		"/Items?ids=" + formatHyphenUUID(moviesLib.ID),
+		"/Users/" + adminUser.ID + "/Items?ids=" + moviesLib.ID,
+	} {
+		qr := getQueryResult(reqPath)
+		if qr.TotalRecordCount != 1 || len(qr.Items) != 1 {
+			t.Fatalf("GET %s expected 1 item, got %+v", reqPath, qr)
+		}
+		got := qr.Items[0]
+		if got.Id != moviesLib.ID || got.Type != "CollectionFolder" || got.CollectionType != "movies" || !got.IsFolder || got.Name != "Movies" {
+			t.Fatalf("GET %s unexpected library DTO: %+v", reqPath, got)
+		}
+	}
+
+	// 2. Mixed IDs: library + movie + genre + person (order preserved).
+	mixedPath := "/Items?ids=" + strings.Join([]string{moviesLib.ID, movieID, genreID, personID}, ",")
+	mixed := getQueryResult(mixedPath)
+	if mixed.TotalRecordCount != 4 || len(mixed.Items) != 4 {
+		t.Fatalf("GET %s expected 4 items, got %+v", mixedPath, mixed)
+	}
+	wantOrder := []struct {
+		id  string
+		typ string
+	}{
+		{moviesLib.ID, "CollectionFolder"},
+		{movieID, "Movie"},
+		{genreID, "Genre"},
+		{personID, "Person"},
+	}
+	for i, want := range wantOrder {
+		if mixed.Items[i].Id != want.id || mixed.Items[i].Type != want.typ {
+			t.Fatalf("mixed item[%d] = (%s, %s), want (%s, %s)", i, mixed.Items[i].Id, mixed.Items[i].Type, want.id, want.typ)
+		}
+	}
+
+	// 3. includeItemTypes filter excludes non-matching fallback types.
+	filtered := getQueryResult("/Items?ids=" + moviesLib.ID + "&includeItemTypes=Movie")
+	if filtered.TotalRecordCount != 0 || len(filtered.Items) != 0 {
+		t.Fatalf("expected 0 items when includeItemTypes=Movie filters out CollectionFolder, got %+v", filtered)
+	}
+}
