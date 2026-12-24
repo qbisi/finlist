@@ -9,7 +9,116 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+const defaultCompatLogCapacity = 300
+
+// CompatLogEntry represents a sanitized 4xx/5xx/unmatched HTTP request recorded
+// for online client compatibility diagnostics.
+type CompatLogEntry struct {
+	Time       time.Time `json:"time"`
+	Status     int       `json:"status"`
+	Method     string    `json:"method"`
+	Path       string    `json:"path"`
+	Query      string    `json:"query"`
+	Client     string    `json:"client"`
+	Device     string    `json:"device"`
+	RemoteAddr string    `json:"remote_addr"`
+}
+
+// CompatLogBuffer is a thread-safe fixed-capacity ring buffer of CompatLogEntry items.
+type CompatLogBuffer struct {
+	mu      sync.RWMutex
+	entries []CompatLogEntry
+	next    int
+	count   int
+}
+
+// NewCompatLogBuffer allocates a ring buffer with the given capacity (defaults to 300).
+func NewCompatLogBuffer(capacity int) *CompatLogBuffer {
+	if capacity <= 0 {
+		capacity = defaultCompatLogCapacity
+	}
+	return &CompatLogBuffer{
+		entries: make([]CompatLogEntry, capacity),
+	}
+}
+
+// Add appends an entry to the ring buffer, overwriting the oldest entry when full.
+func (b *CompatLogBuffer) Add(entry CompatLogEntry) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.entries) == 0 {
+		return
+	}
+	b.entries[b.next] = entry
+	b.next = (b.next + 1) % len(b.entries)
+	if b.count < len(b.entries) {
+		b.count++
+	}
+}
+
+// List returns matching entries ordered newest-first.
+// statusFilter == 0 disables status filtering; statusFilter in [1..9] matches status class
+// (e.g. 4 for 4xx, 5 for 5xx); statusFilter >= 100 matches exact HTTP status code.
+func (b *CompatLogBuffer) List(statusFilter int, clientFilter string, limit int) []CompatLogEntry {
+	if b == nil {
+		return []CompatLogEntry{}
+	}
+	clientLower := strings.ToLower(strings.TrimSpace(clientFilter))
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	if b.count == 0 || len(b.entries) == 0 {
+		return []CompatLogEntry{}
+	}
+	maxOut := b.count
+	if limit > 0 && limit < maxOut {
+		maxOut = limit
+	}
+
+	out := make([]CompatLogEntry, 0, maxOut)
+	n := len(b.entries)
+	for i := 0; i < b.count; i++ {
+		idx := (b.next - 1 - i + n) % n
+		e := b.entries[idx]
+
+		if statusFilter > 0 {
+			if statusFilter < 10 {
+				if e.Status/100 != statusFilter {
+					continue
+				}
+			} else if e.Status != statusFilter {
+				continue
+			}
+		}
+		if clientLower != "" {
+			if !strings.Contains(strings.ToLower(e.Client), clientLower) &&
+				!strings.Contains(strings.ToLower(e.Device), clientLower) {
+				continue
+			}
+		}
+		out = append(out, e)
+		if len(out) >= maxOut {
+			break
+		}
+	}
+	return out
+}
+
+// RecentCompatLogs returns recent sanitized 4xx/5xx HTTP compat entries from the server's ring buffer.
+func (s *Server) RecentCompatLogs(statusFilter int, clientFilter string, limit int) []CompatLogEntry {
+	if s == nil || s.compatLogs == nil {
+		return []CompatLogEntry{}
+	}
+	return s.compatLogs.List(statusFilter, clientFilter, limit)
+}
 
 // statusRecorder captures the HTTP response status while preserving Flusher and Hijacker.
 type statusRecorder struct {
@@ -63,7 +172,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if origin != "*" {
 			h.Add("Vary", "Origin")
 		}
-		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
 		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Origin, Range, If-Range, X-Emby-Authorization, X-Emby-Token, X-MediaBrowser-Token, X-Application")
 		h.Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag")
 		h.Set("Access-Control-Max-Age", "86400")
@@ -78,10 +187,6 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) compatLogMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.cfg.Server.LogHTTPCompat {
-			next.ServeHTTP(w, r)
-			return
-		}
 		origPath := r.URL.Path
 		origRawQuery := r.URL.RawQuery
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -89,18 +194,33 @@ func (s *Server) compatLogMiddleware(next http.Handler) http.Handler {
 
 		if rec.status >= 400 {
 			auth := ParseAuth(r)
-			s.logger.Warn("http compat error",
-				"status", rec.status,
-				"method", r.Method,
-				"path", origPath,
-				"query", sanitizeQuery(origRawQuery),
-				"client", auth.Client,
-				"device", auth.Device,
-				"device_id", auth.DeviceID,
-				"version", auth.Version,
-				"user_agent", r.UserAgent(),
-				"remote_addr", r.RemoteAddr,
-			)
+			sanitizedQuery := sanitizeQuery(origRawQuery)
+			if s.compatLogs != nil {
+				s.compatLogs.Add(CompatLogEntry{
+					Time:       time.Now().UTC(),
+					Status:     rec.status,
+					Method:     r.Method,
+					Path:       origPath,
+					Query:      sanitizedQuery,
+					Client:     auth.Client,
+					Device:     auth.Device,
+					RemoteAddr: r.RemoteAddr,
+				})
+			}
+			if s.cfg.Server.LogHTTPCompat {
+				s.logger.Warn("http compat error",
+					"status", rec.status,
+					"method", r.Method,
+					"path", origPath,
+					"query", sanitizedQuery,
+					"client", auth.Client,
+					"device", auth.Device,
+					"device_id", auth.DeviceID,
+					"version", auth.Version,
+					"user_agent", r.UserAgent(),
+					"remote_addr", r.RemoteAddr,
+				)
+			}
 		}
 	})
 }
@@ -118,7 +238,9 @@ func sanitizeQuery(rawQuery string) string {
 		lk := strings.ToLower(k)
 		if lk == "api_key" || lk == "apikey" || lk == "token" ||
 			lk == "x-emby-token" || lk == "x-mediabrowser-token" ||
-			lk == "password" || lk == "pw" {
+			lk == "password" || lk == "pw" ||
+			lk == "access_token" || lk == "refresh_token" ||
+			lk == "code" || lk == "client_secret" {
 			vals[k] = []string{"REDACTED"}
 		}
 	}

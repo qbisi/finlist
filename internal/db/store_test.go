@@ -2,7 +2,10 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -21,7 +24,14 @@ func openTestStore(t *testing.T) *Store {
 	return store
 }
 
-func ptrBool(v bool) *bool { return &v }
+func ptrBool(v bool) *bool          { return &v }
+func ptrString(v string) *string    { return &v }
+func ptrInt(v int) *int             { return &v }
+func ptrFloat64(v float64) *float64 { return &v }
+func ptrStrings(v []string) *[]string {
+	cp := append([]string(nil), v...)
+	return &cp
+}
 
 func TestEnsureServerID(t *testing.T) {
 	ctx := context.Background()
@@ -985,5 +995,782 @@ func TestUserItemDataPlaybackProgressAndDisplayPreferences(t *testing.T) {
 	otherPrefs, err := store.GetDisplayPreferences(ctx, user.ID, "findroid", "usersettings")
 	if err != nil || len(otherPrefs) != 0 {
 		t.Fatalf("GetDisplayPreferences isolated client: %+v err=%v", otherPrefs, err)
+	}
+}
+
+func TestIdempotentMigrationFromLegacySchema(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	legacySchema := `
+	CREATE TABLE libraries (
+		id TEXT PRIMARY KEY,
+		name TEXT UNIQUE NOT NULL,
+		collection_type TEXT NOT NULL,
+		vfs_paths_json TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);
+	CREATE TABLE items (
+		id TEXT PRIMARY KEY,
+		library_id TEXT NOT NULL,
+		parent_id TEXT NOT NULL,
+		series_id TEXT NOT NULL DEFAULT '',
+		season_id TEXT NOT NULL DEFAULT '',
+		type TEXT NOT NULL,
+		name TEXT NOT NULL,
+		original_title TEXT NOT NULL DEFAULT '',
+		sort_name TEXT NOT NULL,
+		overview TEXT NOT NULL DEFAULT '',
+		year INTEGER NOT NULL DEFAULT 0,
+		premiere_date TEXT NOT NULL DEFAULT '',
+		season_number INTEGER NOT NULL DEFAULT 0,
+		episode_number INTEGER NOT NULL DEFAULT 0,
+		community_rating REAL NOT NULL DEFAULT 0,
+		official_rating TEXT NOT NULL DEFAULT '',
+		tmdb_id TEXT NOT NULL DEFAULT '',
+		imdb_id TEXT NOT NULL DEFAULT '',
+		nfo_hash TEXT NOT NULL DEFAULT '',
+		runtime_ticks INTEGER NOT NULL DEFAULT 0,
+		vfs_dir TEXT NOT NULL DEFAULT '',
+		date_created TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	CREATE TABLE images (
+		id TEXT PRIMARY KEY,
+		item_id TEXT NOT NULL,
+		image_type TEXT NOT NULL,
+		image_index INTEGER NOT NULL DEFAULT 0,
+		tag TEXT NOT NULL,
+		source_type TEXT NOT NULL,
+		source_ref TEXT NOT NULL,
+		local_path TEXT NOT NULL DEFAULT '',
+		width INTEGER NOT NULL DEFAULT 0,
+		height INTEGER NOT NULL DEFAULT 0,
+		blur_hash TEXT NOT NULL DEFAULT '',
+		UNIQUE(item_id, image_type, image_index)
+	);
+	`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		t.Fatalf("create legacy schema: %v", err)
+	}
+
+	libID := DeterministicID("library", "Legacy Movies")
+	itemID := DeterministicID("item", "/legacy/movie.mkv")
+	imgID := DeterministicID("image", itemID+":primary:0")
+	now := "2026-01-01T00:00:00.000000000Z"
+
+	if _, err := rawDB.Exec(
+		`INSERT INTO libraries(id, name, collection_type, vfs_paths_json, created_at) VALUES(?, ?, ?, ?, ?)`,
+		libID, "Legacy Movies", "movies", `["/legacy"]`, now,
+	); err != nil {
+		t.Fatalf("insert legacy library: %v", err)
+	}
+	if _, err := rawDB.Exec(
+		`INSERT INTO items(id, library_id, parent_id, type, name, sort_name, date_created, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		itemID, libID, libID, "Movie", "Legacy Movie", "legacy movie", now, now,
+	); err != nil {
+		t.Fatalf("insert legacy item: %v", err)
+	}
+	if _, err := rawDB.Exec(
+		`INSERT INTO images(id, item_id, image_type, image_index, tag, source_type, source_ref) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		imgID, itemID, "Primary", 0, "tag-legacy", "vfs", "/legacy/poster.jpg",
+	); err != nil {
+		t.Fatalf("insert legacy image: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	// Open twice to verify migration is idempotent and preserves all existing data.
+	for attempt := 1; attempt <= 2; attempt++ {
+		store, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open(attempt %d): %v", attempt, err)
+		}
+
+		lib, err := store.GetLibrary(ctx, libID)
+		if err != nil {
+			t.Fatalf("GetLibrary(attempt %d): %v", attempt, err)
+		}
+		if lib.Name != "Legacy Movies" || lib.Source != LibrarySourceConfig || lib.ScanConcurrency != 2 {
+			t.Fatalf("unexpected migrated library: %+v", lib)
+		}
+
+		it, err := store.GetItem(ctx, itemID)
+		if err != nil {
+			t.Fatalf("GetItem(attempt %d): %v", attempt, err)
+		}
+		if it.Name != "Legacy Movie" || len(it.LockedFields) != 0 || it.MetadataSource != "" {
+			t.Fatalf("unexpected migrated item: %+v", it)
+		}
+
+		img, err := store.GetImage(ctx, itemID, "Primary", 0)
+		if err != nil {
+			t.Fatalf("GetImage(attempt %d): %v", attempt, err)
+		}
+		if img.Tag != "tag-legacy" || img.IsLocked {
+			t.Fatalf("unexpected migrated image: %+v", img)
+		}
+
+		if attempt == 1 {
+			if err := store.UpsertIgnoredPath(ctx, IgnoredPath{VFSPath: "/legacy/skip.mkv", LibraryID: libID, Reason: "corrupt"}); err != nil {
+				t.Fatalf("UpsertIgnoredPath after migration: %v", err)
+			}
+			if err := store.UpsertScanError(ctx, ScanError{VFSPath: "/legacy/err.mkv", LibraryID: libID, Stage: "probe", Message: "boom"}); err != nil {
+				t.Fatalf("UpsertScanError after migration: %v", err)
+			}
+		} else {
+			ignored, err := store.IsPathIgnored(ctx, "/legacy/skip.mkv")
+			if err != nil || !ignored {
+				t.Fatalf("expected ignored path persisted across reopen, ignored=%v err=%v", ignored, err)
+			}
+			errs, err := store.ListScanErrors(ctx, libID)
+			if err != nil || len(errs) != 1 || errs[0].Message != "boom" {
+				t.Fatalf("expected scan error persisted across reopen, got %+v err=%v", errs, err)
+			}
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close(attempt %d): %v", attempt, err)
+		}
+	}
+}
+
+func TestPanelLibrariesAndNixOSSafeSync(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	// 1. Sync initial config libraries.
+	synced, err := store.SyncLibraries(ctx, []Library{
+		{Name: "Config Movies", CollectionType: "movies", VFSPaths: []string{"/od/movies"}, ScanConcurrency: 4},
+		{Name: "Config Removed", CollectionType: "tvshows", VFSPaths: []string{"/od/old"}},
+	})
+	if err != nil {
+		t.Fatalf("SyncLibraries initial: %v", err)
+	}
+	if len(synced) != 2 || synced[0].Source != LibrarySourceConfig || synced[0].ScanConcurrency != 4 || synced[1].ScanConcurrency != 2 {
+		t.Fatalf("unexpected synced config libs: %+v", synced)
+	}
+	cfgMoviesID := synced[0].ID
+	cfgRemovedID := synced[1].ID
+
+	// 2. Create panel-managed libraries; verify source='panel' and concurrency clamping (1..8, default 2).
+	animeLib, err := store.CreateLibrary(ctx, Library{
+		Name:            "Anime",
+		CollectionType:  "tvshows",
+		VFSPaths:        []string{"/189/anime/", "/189/anime"},
+		ScanConcurrency: 99,
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary Anime: %v", err)
+	}
+	if animeLib.Source != LibrarySourcePanel || animeLib.ScanConcurrency != 8 || len(animeLib.VFSPaths) != 1 || animeLib.VFSPaths[0] != "/189/anime" {
+		t.Fatalf("unexpected Anime library: %+v", animeLib)
+	}
+
+	docuLib, err := store.CreateLibrary(ctx, Library{
+		Name:            "Documentaries",
+		CollectionType:  "movies",
+		VFSPaths:        []string{"/gd/docs"},
+		ScanConcurrency: 0,
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary Documentaries: %v", err)
+	}
+	if docuLib.Source != LibrarySourcePanel || docuLib.ScanConcurrency != 2 {
+		t.Fatalf("unexpected Documentaries library: %+v", docuLib)
+	}
+
+	// Reject invalid collection type.
+	if _, err := store.CreateLibrary(ctx, Library{Name: "Music", CollectionType: "music"}); err == nil {
+		t.Fatal("expected error for invalid collection_type")
+	}
+
+	// Insert items under panel library & soon-to-be-removed config library.
+	animeItemID := DeterministicID("item", "/189/anime/show")
+	if err := store.UpsertItem(ctx, Item{
+		ID: animeItemID, LibraryID: animeLib.ID, ParentID: animeLib.ID, Type: "Series", Name: "Frieren",
+	}); err != nil {
+		t.Fatalf("UpsertItem anime: %v", err)
+	}
+	oldItemID := DeterministicID("item", "/od/old/show")
+	if err := store.UpsertItem(ctx, Item{
+		ID: oldItemID, LibraryID: cfgRemovedID, ParentID: cfgRemovedID, Type: "Series", Name: "Old Show",
+	}); err != nil {
+		t.Fatalf("UpsertItem old: %v", err)
+	}
+
+	// 3. Re-sync config libraries removing "Config Removed" and colliding on "Anime" name.
+	//    CRITICAL: "Config Removed" MUST be pruned, while "Anime" & "Documentaries" (source='panel')
+	//    and their items MUST NEVER be deleted or overwritten!
+	if _, err := store.SyncLibraries(ctx, []Library{
+		{Name: "Config Movies", CollectionType: "movies", VFSPaths: []string{"/od/movies", "/189/movies"}, ScanConcurrency: 3},
+		{Name: "Anime", CollectionType: "movies", VFSPaths: []string{"/should/not/overwrite"}},
+	}); err != nil {
+		t.Fatalf("SyncLibraries resync: %v", err)
+	}
+
+	if _, err := store.GetLibrary(ctx, cfgRemovedID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected removed config library to be pruned, got %v", err)
+	}
+	if _, err := store.GetItem(ctx, oldItemID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected item under removed config library to cascade-delete, got %v", err)
+	}
+
+	animeAfter, err := store.GetLibrary(ctx, animeLib.ID)
+	if err != nil {
+		t.Fatalf("GetLibrary Anime after sync: %v", err)
+	}
+	if animeAfter.Source != LibrarySourcePanel || animeAfter.CollectionType != "tvshows" || len(animeAfter.VFSPaths) != 1 || animeAfter.VFSPaths[0] != "/189/anime" {
+		t.Fatalf("panel library Anime was mutated by SyncLibraries: %+v", animeAfter)
+	}
+	if _, err := store.GetItem(ctx, animeItemID); err != nil {
+		t.Fatalf("expected panel library item to survive SyncLibraries, got %v", err)
+	}
+
+	// 4. Config library read-only protections on UpdateLibrary and DeleteLibrary.
+	if _, err := store.UpdateLibrary(ctx, cfgMoviesID, "Renamed", nil, 4); !errors.Is(err, ErrConfigLibraryReadOnly) {
+		t.Fatalf("expected ErrConfigLibraryReadOnly on UpdateLibrary(config), got %v", err)
+	}
+	if err := store.DeleteLibrary(ctx, cfgMoviesID); !errors.Is(err, ErrConfigLibraryReadOnly) {
+		t.Fatalf("expected ErrConfigLibraryReadOnly on DeleteLibrary(config), got %v", err)
+	}
+
+	// 5. Update panel library.
+	updatedAnime, err := store.UpdateLibrary(ctx, animeLib.ID, "Anime HD", []string{"/189/anime", "/gd/anime"}, 6)
+	if err != nil {
+		t.Fatalf("UpdateLibrary Anime: %v", err)
+	}
+	if updatedAnime.Name != "Anime HD" || updatedAnime.CollectionType != "tvshows" || len(updatedAnime.VFSPaths) != 2 || updatedAnime.ScanConcurrency != 6 {
+		t.Fatalf("unexpected updated panel library: %+v", updatedAnime)
+	}
+	if _, err := store.UpdateLibrary(ctx, DeterministicID("missing", "lib"), "X", nil, 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on UpdateLibrary(missing), got %v", err)
+	}
+
+	// 6. SyncLibraries(nil) removes all config libraries while keeping panel libraries intact.
+	if _, err := store.SyncLibraries(ctx, nil); err != nil {
+		t.Fatalf("SyncLibraries(nil): %v", err)
+	}
+	if _, err := store.GetLibrary(ctx, cfgMoviesID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected config library pruned on SyncLibraries(nil), got %v", err)
+	}
+	remaining, err := store.ListLibraries(ctx)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("expected 2 panel libraries remaining after SyncLibraries(nil), got %+v err=%v", remaining, err)
+	}
+
+	// 7. Delete panel library cleans up library, items, and scan_errors.
+	if err := store.UpsertScanError(ctx, ScanError{VFSPath: "/gd/docs/bad.mkv", LibraryID: docuLib.ID, Stage: "probe", Message: "err"}); err != nil {
+		t.Fatalf("UpsertScanError: %v", err)
+	}
+	if err := store.DeleteLibrary(ctx, docuLib.ID); err != nil {
+		t.Fatalf("DeleteLibrary docu: %v", err)
+	}
+	if _, err := store.GetLibrary(ctx, docuLib.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected docu deleted, got %v", err)
+	}
+	docuErrs, err := store.ListScanErrors(ctx, docuLib.ID)
+	if err != nil || len(docuErrs) != 0 {
+		t.Fatalf("expected docu scan errors cleared on delete, got %+v err=%v", docuErrs, err)
+	}
+}
+
+func TestIgnoredPathsAndScanErrors(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	libA := DeterministicID("library", "A")
+	libB := DeterministicID("library", "B")
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	// Ignored paths
+	if err := store.UpsertIgnoredPath(ctx, IgnoredPath{
+		VFSPath:   "/189/movies/bad_dir/",
+		LibraryID: libA,
+		Reason:    "InfoSecurityErrorCode",
+		CreatedAt: t0,
+	}); err != nil {
+		t.Fatalf("UpsertIgnoredPath dir: %v", err)
+	}
+	if err := store.UpsertIgnoredPath(ctx, IgnoredPath{
+		VFSPath:   "/189/movies/100%_sample.mkv",
+		LibraryID: libA,
+		Reason:    "sample file",
+		CreatedAt: t0.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertIgnoredPath file: %v", err)
+	}
+
+	list, err := store.ListIgnoredPaths(ctx)
+	if err != nil || len(list) != 2 || list[0].VFSPath != "/189/movies/100%_sample.mkv" || list[1].VFSPath != "/189/movies/bad_dir" {
+		t.Fatalf("ListIgnoredPaths: %+v err=%v", list, err)
+	}
+
+	set, err := store.ListIgnoredPathSet(ctx)
+	if err != nil || len(set) != 2 {
+		t.Fatalf("ListIgnoredPathSet: %+v err=%v", set, err)
+	}
+	if _, ok := set["/189/movies/bad_dir"]; !ok {
+		t.Fatalf("expected normalized /189/movies/bad_dir in set: %+v", set)
+	}
+
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/189/movies/bad_dir", true},
+		{"/189/movies/bad_dir/video.mkv", true},
+		{"/189/movies/bad_dir2/video.mkv", false},
+		{"/189/movies/100%_sample.mkv", true},
+		{"/189/movies/100X_sample.mkv", false},
+		{"/189/movies/ok.mkv", false},
+	}
+	for _, tc := range cases {
+		got, err := store.IsPathIgnored(ctx, tc.path)
+		if err != nil || got != tc.want {
+			t.Fatalf("IsPathIgnored(%q) = (%v, %v), want %v", tc.path, got, err, tc.want)
+		}
+	}
+
+	if err := store.DeleteIgnoredPath(ctx, "/189/movies/bad_dir/"); err != nil {
+		t.Fatalf("DeleteIgnoredPath: %v", err)
+	}
+	if got, err := store.IsPathIgnored(ctx, "/189/movies/bad_dir/video.mkv"); err != nil || got {
+		t.Fatalf("expected path no longer ignored after delete, got=%v err=%v", got, err)
+	}
+
+	// Scan errors
+	if err := store.UpsertScanError(ctx, ScanError{
+		VFSPath: "/189/a/corrupt.mkv", LibraryID: libA, Stage: "probe", Message: "eof", LastSeen: t0,
+	}); err != nil {
+		t.Fatalf("UpsertScanError a1: %v", err)
+	}
+	if err := store.UpsertScanError(ctx, ScanError{
+		VFSPath: "/189/a/corrupt.mkv", LibraryID: libA, Stage: "probe", Message: "ffprobe timeout", LastSeen: t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertScanError a1 update: %v", err)
+	}
+	if err := store.UpsertScanError(ctx, ScanError{
+		VFSPath: "/189/b/blocked.mkv", LibraryID: libB, Stage: "stat", Message: "InfoSecurityErrorCode", LastSeen: t0.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertScanError b1: %v", err)
+	}
+
+	allErrs, err := store.ListScanErrors(ctx, "")
+	if err != nil || len(allErrs) != 2 || allErrs[0].VFSPath != "/189/a/corrupt.mkv" || allErrs[0].Message != "ffprobe timeout" {
+		t.Fatalf("ListScanErrors all: %+v err=%v", allErrs, err)
+	}
+	libBErrs, err := store.ListScanErrors(ctx, libB)
+	if err != nil || len(libBErrs) != 1 || libBErrs[0].VFSPath != "/189/b/blocked.mkv" {
+		t.Fatalf("ListScanErrors libB: %+v err=%v", libBErrs, err)
+	}
+
+	if err := store.DeleteScanError(ctx, "/189/a/corrupt.mkv"); err != nil {
+		t.Fatalf("DeleteScanError: %v", err)
+	}
+	if err := store.ClearLibraryScanErrors(ctx, libB); err != nil {
+		t.Fatalf("ClearLibraryScanErrors: %v", err)
+	}
+	emptyErrs, err := store.ListScanErrors(ctx, "")
+	if err != nil || len(emptyErrs) != 0 {
+		t.Fatalf("expected 0 scan errors after clear, got %+v err=%v", emptyErrs, err)
+	}
+}
+
+func TestLockedFieldsMetadataUpdateSubtitlesAndLockedImages(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	libs, err := store.SyncLibraries(ctx, []Library{
+		{Name: "Movies", CollectionType: "movies", VFSPaths: []string{"/movies"}},
+	})
+	if err != nil {
+		t.Fatalf("SyncLibraries: %v", err)
+	}
+	libID := libs[0].ID
+	itemID := DeterministicID("item", "/movies/blade_runner.mkv")
+
+	if err := store.UpsertItem(ctx, Item{
+		ID:             itemID,
+		LibraryID:      libID,
+		ParentID:       libID,
+		Type:           "Movie",
+		Name:           "Blade Runner",
+		SortName:       "blade runner",
+		Overview:       "Original overview",
+		Year:           1982,
+		LockedFields:   []string{" Overview ", "OVERVIEW", ""},
+		MetadataSource: "nfo",
+	}); err != nil {
+		t.Fatalf("UpsertItem: %v", err)
+	}
+
+	got, err := store.GetItem(ctx, itemID)
+	if err != nil {
+		t.Fatalf("GetItem: %v", err)
+	}
+	if !reflect.DeepEqual(got.LockedFields, []string{"overview"}) || got.MetadataSource != "nfo" || !got.HasLockedField("OVERVIEW") {
+		t.Fatalf("unexpected initial item lock/source: %+v", got)
+	}
+
+	// Partial metadata patch merges edited fields into locked_fields and sets metadata_source="manual".
+	patched, err := store.UpdateItemMetadata(ctx, itemID, ItemMetadataPatch{
+		Name:           ptrString("Blade Runner: The Final Cut"),
+		Year:           ptrInt(2007),
+		OfficialRating: ptrString("R"),
+		Genres:         ptrStrings([]string{"Sci-Fi", "Neo-Noir"}),
+	})
+	if err != nil {
+		t.Fatalf("UpdateItemMetadata patch 1: %v", err)
+	}
+	wantLocks1 := []string{"genres", "name", "official_rating", "overview", "year"}
+	if patched.Name != "Blade Runner: The Final Cut" || patched.Year != 2007 || patched.OfficialRating != "R" ||
+		patched.MetadataSource != "manual" || !reflect.DeepEqual(patched.LockedFields, wantLocks1) {
+		t.Fatalf("unexpected patched item 1: %+v", patched)
+	}
+	genres, err := store.ListItemGenres(ctx, itemID)
+	if err != nil || len(genres) != 2 {
+		t.Fatalf("expected 2 genres after metadata patch, got %+v err=%v", genres, err)
+	}
+
+	// Explicit LockedFields replaces lock list.
+	patched2, err := store.UpdateItemMetadata(ctx, itemID, ItemMetadataPatch{
+		CommunityRating: ptrFloat64(8.9),
+		LockedFields:    ptrStrings([]string{"Name", "community_rating"}),
+	})
+	if err != nil {
+		t.Fatalf("UpdateItemMetadata explicit locks: %v", err)
+	}
+	if patched2.CommunityRating != 8.9 || !reflect.DeepEqual(patched2.LockedFields, []string{"community_rating", "name"}) {
+		t.Fatalf("unexpected explicit locked_fields: %+v", patched2)
+	}
+
+	// UnlockAll clears all locked fields.
+	unlocked, err := store.UpdateItemMetadata(ctx, itemID, ItemMetadataPatch{UnlockAll: true})
+	if err != nil {
+		t.Fatalf("UpdateItemMetadata UnlockAll: %v", err)
+	}
+	if len(unlocked.LockedFields) != 0 {
+		t.Fatalf("expected empty LockedFields after UnlockAll, got %+v", unlocked.LockedFields)
+	}
+
+	if _, err := store.UpdateItemMetadata(ctx, DeterministicID("missing", "item"), ItemMetadataPatch{Name: ptrString("X")}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing item, got %v", err)
+	}
+
+	// UpdateSubtitle
+	if err := store.ReplaceSubtitles(ctx, itemID, []Subtitle{
+		{StreamIndex: 2, VFSPath: "/movies/blade_runner.srt", Format: "srt", Language: "und", Title: "Unknown"},
+	}); err != nil {
+		t.Fatalf("ReplaceSubtitles: %v", err)
+	}
+	subs, err := store.ListSubtitles(ctx, itemID)
+	if err != nil || len(subs) != 1 {
+		t.Fatalf("ListSubtitles: %+v err=%v", subs, err)
+	}
+	updatedSub, err := store.UpdateSubtitle(ctx, subs[0].ID, SubtitlePatch{
+		Language:  ptrString("zho"),
+		Title:     ptrString("Chinese Simplified"),
+		IsDefault: ptrBool(true),
+		IsForced:  ptrBool(true),
+	})
+	if err != nil {
+		t.Fatalf("UpdateSubtitle: %v", err)
+	}
+	if updatedSub.Language != "zho" || updatedSub.Title != "Chinese Simplified" || !updatedSub.IsDefault || !updatedSub.IsForced {
+		t.Fatalf("unexpected updated subtitle: %+v", updatedSub)
+	}
+	if _, err := store.UpdateSubtitle(ctx, DeterministicID("missing", "sub"), SubtitlePatch{Language: ptrString("eng")}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing subtitle, got %v", err)
+	}
+
+	// Locked image preservation
+	if err := store.UpsertImage(ctx, Image{
+		ItemID:     itemID,
+		ImageType:  "Primary",
+		ImageIndex: 0,
+		Tag:        "tag-vfs-1",
+		SourceType: "vfs",
+		SourceRef:  "/movies/poster.jpg",
+		LocalPath:  "/cache/images/vfs1.jpg",
+	}); err != nil {
+		t.Fatalf("UpsertImage initial unlocked: %v", err)
+	}
+
+	// Lock custom Primary image via force=true.
+	if err := store.UpsertImageLocked(ctx, Image{
+		ItemID:     itemID,
+		ImageType:  "Primary",
+		ImageIndex: 0,
+		Tag:        "tag-custom",
+		SourceType: "custom",
+		SourceRef:  "custom/poster.png",
+		LocalPath:  "/cache/images/custom/poster.png",
+		IsLocked:   true,
+	}, true); err != nil {
+		t.Fatalf("UpsertImageLocked custom: %v", err)
+	}
+
+	// Scanner tries to overwrite with UpsertImage -> MUST be skipped!
+	if err := store.UpsertImage(ctx, Image{
+		ItemID:     itemID,
+		ImageType:  "primary",
+		ImageIndex: 0,
+		Tag:        "tag-scanner-overwrite",
+		SourceType: "tmdb",
+		SourceRef:  "/tmdb.jpg",
+		LocalPath:  "/cache/images/tmdb.jpg",
+	}); err != nil {
+		t.Fatalf("UpsertImage against locked slot: %v", err)
+	}
+	imgAfter, err := store.GetImage(ctx, itemID, "Primary", 0)
+	if err != nil {
+		t.Fatalf("GetImage locked: %v", err)
+	}
+	if !imgAfter.IsLocked || imgAfter.Tag != "tag-custom" || imgAfter.SourceType != "custom" || imgAfter.LocalPath != "/cache/images/custom/poster.png" {
+		t.Fatalf("locked image was overwritten: %+v", imgAfter)
+	}
+
+	// Unlocked Backdrop slot can still be written normally.
+	if err := store.UpsertImage(ctx, Image{
+		ItemID:     itemID,
+		ImageType:  "Backdrop",
+		ImageIndex: 0,
+		Tag:        "bg-1",
+		SourceType: "vfs",
+		SourceRef:  "/movies/fanart.jpg",
+	}); err != nil {
+		t.Fatalf("UpsertImage backdrop: %v", err)
+	}
+
+	// Force overwrite unlocks and replaces Primary image.
+	if err := store.UpsertImageLocked(ctx, Image{
+		ItemID:     itemID,
+		ImageType:  "Primary",
+		ImageIndex: 0,
+		Tag:        "tag-forced-unlock",
+		SourceType: "vfs",
+		SourceRef:  "/movies/poster2.jpg",
+		IsLocked:   false,
+	}, true); err != nil {
+		t.Fatalf("UpsertImageLocked force unlock: %v", err)
+	}
+	imgUnlocked, err := store.GetImage(ctx, itemID, "Primary", 0)
+	if err != nil || imgUnlocked.IsLocked || imgUnlocked.Tag != "tag-forced-unlock" {
+		t.Fatalf("expected unlocked replacement, got %+v err=%v", imgUnlocked, err)
+	}
+}
+
+func TestAdminQueriesStatsSessionsAndMaps(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	user, err := store.EnsureUser(ctx, "admin", "hash", true)
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	libs, err := store.SyncLibraries(ctx, []Library{
+		{Name: "Movies", CollectionType: "movies", VFSPaths: []string{"/movies"}},
+		{Name: "TV", CollectionType: "tvshows", VFSPaths: []string{"/tv"}},
+	})
+	if err != nil {
+		t.Fatalf("SyncLibraries: %v", err)
+	}
+	movieLib, tvLib := libs[0].ID, libs[1].ID
+
+	// Movie 1: Complete, has Primary (unlocked) & Backdrop, 2 subtitles, 1 person with local image.
+	m1 := DeterministicID("item", "/movies/complete.mkv")
+	// Movie 2: Missing Primary image, incomplete (no overview), locked via locked_fields.
+	m2 := DeterministicID("item", "/movies/incomplete.mkv")
+	// Series 1: Complete metadata, has locked Primary image, 1 Season, 1 Episode (with overview, year=0).
+	ser1 := DeterministicID("item", "/tv/show")
+	sn1 := DeterministicID("item", "/tv/show/s1")
+	ep1 := DeterministicID("item", "/tv/show/s01e01.mkv")
+
+	for _, it := range []Item{
+		{ID: m1, LibraryID: movieLib, ParentID: movieLib, Type: "Movie", Name: "Alpha Movie", SortName: "alpha", Overview: "Full plot", Year: 2022, RuntimeTicks: 7200_0000000},
+		{ID: m2, LibraryID: movieLib, ParentID: movieLib, Type: "Movie", Name: "Beta Missing", SortName: "beta", Overview: "", Year: 2023, LockedFields: []string{"name"}, MetadataSource: "manual"},
+		{ID: ser1, LibraryID: tvLib, ParentID: tvLib, Type: "Series", Name: "Gamma Show", SortName: "gamma", Overview: "Show overview", Year: 2021},
+		{ID: sn1, LibraryID: tvLib, ParentID: ser1, SeriesID: ser1, Type: "Season", Name: "Season 1", SortName: "season 1", Overview: "S1 overview", SeasonNumber: 1},
+		{ID: ep1, LibraryID: tvLib, ParentID: sn1, SeriesID: ser1, SeasonID: sn1, Type: "Episode", Name: "Pilot", SortName: "pilot", Overview: "Pilot overview", SeasonNumber: 1, EpisodeNumber: 1},
+	} {
+		if err := store.UpsertItem(ctx, it); err != nil {
+			t.Fatalf("UpsertItem %s: %v", it.Name, err)
+		}
+	}
+
+	if err := store.UpsertMediaFile(ctx, MediaFile{ItemID: m1, VFSPath: "/movies/complete.mkv", Fingerprint: "fp1", Container: "mkv", Size: 4096}); err != nil {
+		t.Fatalf("UpsertMediaFile m1: %v", err)
+	}
+	if err := store.UpsertMediaFile(ctx, MediaFile{ItemID: m2, VFSPath: "/movies/incomplete.mkv", Fingerprint: "fp2", Container: "mp4", Size: 2048}); err != nil {
+		t.Fatalf("UpsertMediaFile m2: %v", err)
+	}
+	if err := store.UpsertMediaFile(ctx, MediaFile{ItemID: ep1, VFSPath: "/tv/show/s01e01.mkv", Fingerprint: "fp3", Container: "mkv", Size: 1024}); err != nil {
+		t.Fatalf("UpsertMediaFile ep1: %v", err)
+	}
+
+	if err := store.ReplaceSubtitles(ctx, m1, []Subtitle{
+		{StreamIndex: 2, VFSPath: "/movies/complete.en.srt", Format: "srt", Language: "eng"},
+		{StreamIndex: 3, VFSPath: "/movies/complete.zh.srt", Format: "srt", Language: "zho"},
+	}); err != nil {
+		t.Fatalf("ReplaceSubtitles m1: %v", err)
+	}
+
+	if err := store.UpsertImage(ctx, Image{
+		ItemID: m1, ImageType: "Primary", ImageIndex: 0, Tag: "m1-pri", SourceType: "vfs", SourceRef: "/movies/p.jpg", LocalPath: "/cache/images/m1.webp",
+	}); err != nil {
+		t.Fatalf("UpsertImage m1 primary: %v", err)
+	}
+	if err := store.UpsertImage(ctx, Image{
+		ItemID: m1, ImageType: "Backdrop", ImageIndex: 0, Tag: "m1-bg", SourceType: "vfs", SourceRef: "/movies/b.jpg", LocalPath: "/cache/images/m1_bg.webp",
+	}); err != nil {
+		t.Fatalf("UpsertImage m1 backdrop: %v", err)
+	}
+	if err := store.UpsertImageLocked(ctx, Image{
+		ItemID: ser1, ImageType: "Primary", ImageIndex: 0, Tag: "ser1-custom", SourceType: "custom", SourceRef: "custom/ser1.png", LocalPath: "/cache/images/custom/ser1.png", IsLocked: true,
+	}, true); err != nil {
+		t.Fatalf("UpsertImageLocked ser1: %v", err)
+	}
+	if err := store.ReplaceItemPeople(ctx, m1, []Person{
+		{Name: "Jane Doe", Type: "Actor", LocalImage: "/cache/images/people/jane.webp"},
+	}); err != nil {
+		t.Fatalf("ReplaceItemPeople: %v", err)
+	}
+
+	if err := store.UpsertScanError(ctx, ScanError{VFSPath: "/movies/broken.mkv", LibraryID: movieLib, Stage: "probe", Message: "err"}); err != nil {
+		t.Fatalf("UpsertScanError: %v", err)
+	}
+	if err := store.UpsertIgnoredPath(ctx, IgnoredPath{VFSPath: "/movies/sample.mkv", LibraryID: movieLib, Reason: "sample"}); err != nil {
+		t.Fatalf("UpsertIgnoredPath: %v", err)
+	}
+
+	// QueryAdminMedia filters
+	allRows, total, err := store.QueryAdminMedia(ctx, AdminMediaFilter{Filter: "all", Limit: 10})
+	if err != nil || total != 5 || len(allRows) != 5 {
+		t.Fatalf("QueryAdminMedia all: len=%d total=%d err=%v", len(allRows), total, err)
+	}
+	// First row sorted by sort_name is Alpha Movie (m1).
+	if allRows[0].ID != m1 || !allRows[0].HasPrimary || !allRows[0].HasBackdrop || allRows[0].PrimaryTag != "m1-pri" ||
+		allRows[0].VFSPath != "/movies/complete.mkv" || allRows[0].Container != "mkv" || allRows[0].Size != 4096 || allRows[0].SubtitleCount != 2 {
+		t.Fatalf("unexpected enriched AdminMediaRow for m1: %+v", allRows[0])
+	}
+
+	missingMovieRows, total, err := store.QueryAdminMedia(ctx, AdminMediaFilter{Type: "Movie", Filter: "missing_images"})
+	if err != nil || total != 1 || missingMovieRows[0].ID != m2 {
+		t.Fatalf("QueryAdminMedia missing_images(Movie): %+v total=%d err=%v", missingMovieRows, total, err)
+	}
+
+	incompleteRows, total, err := store.QueryAdminMedia(ctx, AdminMediaFilter{Filter: "incomplete"})
+	if err != nil || total != 1 || incompleteRows[0].ID != m2 {
+		t.Fatalf("QueryAdminMedia incomplete (ep1 with overview+year=0 should not match): %+v total=%d err=%v", incompleteRows, total, err)
+	}
+
+	lockedRows, total, err := store.QueryAdminMedia(ctx, AdminMediaFilter{Filter: "locked"})
+	if err != nil || total != 2 || lockedRows[0].ID != m2 || lockedRows[1].ID != ser1 {
+		t.Fatalf("QueryAdminMedia locked (m2 locked_fields + ser1 locked image): %+v total=%d err=%v", lockedRows, total, err)
+	}
+
+	searchByPath, total, err := store.QueryAdminMedia(ctx, AdminMediaFilter{LibraryID: tvLib, Query: "s01e01"})
+	if err != nil || total != 1 || searchByPath[0].ID != ep1 {
+		t.Fatalf("QueryAdminMedia search by VFSPath: %+v total=%d err=%v", searchByPath, total, err)
+	}
+
+	pagedRows, total, err := store.QueryAdminMedia(ctx, AdminMediaFilter{Offset: 1, Limit: 2})
+	if err != nil || total != 5 || len(pagedRows) != 2 || pagedRows[0].ID != m2 || pagedRows[1].ID != ser1 {
+		t.Fatalf("QueryAdminMedia pagination: %+v total=%d err=%v", pagedRows, total, err)
+	}
+
+	// GetAdminStats
+	stats, err := store.GetAdminStats(ctx)
+	if err != nil {
+		t.Fatalf("GetAdminStats: %v", err)
+	}
+	wantStats := AdminStats{
+		Movies:          2,
+		Series:          1,
+		Seasons:         1,
+		Episodes:        1,
+		MissingImages:   1, // m2 (m1 and ser1 have Primary)
+		IncompleteItems: 1, // m2 (missing overview)
+		LockedItems:     2, // m2 (locked_fields) + ser1 (locked image)
+		ScanErrors:      1,
+		IgnoredPaths:    1,
+	}
+	if *stats != wantStats {
+		t.Fatalf("GetAdminStats = %+v, want %+v", *stats, wantStats)
+	}
+
+	// ListAllLocalImagePaths (images + people)
+	localPaths, err := store.ListAllLocalImagePaths(ctx)
+	if err != nil || len(localPaths) != 4 {
+		t.Fatalf("ListAllLocalImagePaths: %+v err=%v", localPaths, err)
+	}
+	for _, want := range []string{
+		"/cache/images/m1.webp",
+		"/cache/images/m1_bg.webp",
+		"/cache/images/custom/ser1.png",
+		"/cache/images/people/jane.webp",
+	} {
+		if _, ok := localPaths[want]; !ok {
+			t.Fatalf("missing expected local path %q in %+v", want, localPaths)
+		}
+	}
+
+	// GetMediaFileByVFSPathMap
+	vfsMap, err := store.GetMediaFileByVFSPathMap(ctx)
+	if err != nil || len(vfsMap) != 3 || vfsMap["/movies/complete.mkv"] != m1 || vfsMap["/tv/show/s01e01.mkv"] != ep1 {
+		t.Fatalf("GetMediaFileByVFSPathMap: %+v err=%v", vfsMap, err)
+	}
+
+	// ListSessions & DeleteSessionByPrefix
+	t0 := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	_, err = store.CreateSession(ctx, Session{
+		Token: "aaaaaaaa111111111111111111111111", UserID: user.ID, DeviceID: "d1", DeviceName: "Phone", ClientName: "Findroid", LastActivity: t0,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession 1: %v", err)
+	}
+	_, err = store.CreateSession(ctx, Session{
+		Token: "aaaaaaaa222222222222222222222222", UserID: user.ID, DeviceID: "d2", DeviceName: "Web", ClientName: "Jellyfin Vue", LastActivity: t0.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession 2: %v", err)
+	}
+	_, err = store.CreateSession(ctx, Session{
+		Token: "bbbbbbbb333333333333333333333333", UserID: user.ID, DeviceID: "d3", DeviceName: "TV", ClientName: "AndroidTV", LastActivity: t0.Add(30 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession 3: %v", err)
+	}
+
+	sessions, err := store.ListSessions(ctx)
+	if err != nil || len(sessions) != 3 || sessions[0].DeviceID != "d2" || sessions[1].DeviceID != "d3" || sessions[2].DeviceID != "d1" {
+		t.Fatalf("ListSessions ordering: %+v err=%v", sessions, err)
+	}
+
+	// Too short (<8 chars) -> error.
+	if deleted, err := store.DeleteSessionByPrefix(ctx, "bbbbbbb"); err == nil || deleted {
+		t.Fatalf("expected error for <8 char prefix, got deleted=%v err=%v", deleted, err)
+	}
+	// Ambiguous (>=8 chars matching 2 sessions) -> error, neither deleted.
+	if deleted, err := store.DeleteSessionByPrefix(ctx, "aaaaaaaa"); err == nil || deleted {
+		t.Fatalf("expected error for ambiguous prefix, got deleted=%v err=%v", deleted, err)
+	}
+	// Non-matching (>=8 chars) -> (false, nil).
+	if deleted, err := store.DeleteSessionByPrefix(ctx, "cccccccc"); err != nil || deleted {
+		t.Fatalf("expected (false, nil) for non-matching prefix, got deleted=%v err=%v", deleted, err)
+	}
+	// Unique match (>=8 chars) -> deletes only matching session.
+	if deleted, err := store.DeleteSessionByPrefix(ctx, "aaaaaaaa1"); err != nil || !deleted {
+		t.Fatalf("expected (true, nil) for unique prefix, got deleted=%v err=%v", deleted, err)
+	}
+	sessionsAfter, err := store.ListSessions(ctx)
+	if err != nil || len(sessionsAfter) != 2 {
+		t.Fatalf("expected 2 remaining sessions after prefix delete, got %+v err=%v", sessionsAfter, err)
 	}
 }

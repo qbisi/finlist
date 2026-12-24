@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS libraries (
 	name TEXT UNIQUE NOT NULL,
 	collection_type TEXT NOT NULL,
 	vfs_paths_json TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT 'config',
+	scan_concurrency INTEGER NOT NULL DEFAULT 2,
 	created_at TEXT NOT NULL
 );
 
@@ -81,6 +83,8 @@ CREATE TABLE IF NOT EXISTS items (
 	nfo_hash TEXT NOT NULL DEFAULT '',
 	runtime_ticks INTEGER NOT NULL DEFAULT 0,
 	vfs_dir TEXT NOT NULL DEFAULT '',
+	locked_fields TEXT NOT NULL DEFAULT '',
+	metadata_source TEXT NOT NULL DEFAULT '',
 	date_created TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
 	FOREIGN KEY(library_id) REFERENCES libraries(id) ON DELETE CASCADE
@@ -134,6 +138,7 @@ CREATE TABLE IF NOT EXISTS images (
 	width INTEGER NOT NULL DEFAULT 0,
 	height INTEGER NOT NULL DEFAULT 0,
 	blur_hash TEXT NOT NULL DEFAULT '',
+	is_locked INTEGER NOT NULL DEFAULT 0,
 	UNIQUE(item_id, image_type, image_index),
 	FOREIGN KEY(item_id) REFERENCES items(id) ON DELETE CASCADE
 );
@@ -194,7 +199,92 @@ CREATE TABLE IF NOT EXISTS display_preferences (
 	PRIMARY KEY(user_id, client, pref_id),
 	FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS ignored_paths (
+	vfs_path TEXT PRIMARY KEY,
+	library_id TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scan_errors (
+	vfs_path TEXT PRIMARY KEY,
+	library_id TEXT NOT NULL,
+	stage TEXT NOT NULL,
+	message TEXT NOT NULL,
+	last_seen TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scan_errors_library ON scan_errors(library_id);
 `
+
+type columnMigration struct {
+	table      string
+	column     string
+	definition string
+}
+
+var columnMigrations = []columnMigration{
+	{table: "libraries", column: "source", definition: "source TEXT NOT NULL DEFAULT 'config'"},
+	{table: "libraries", column: "scan_concurrency", definition: "scan_concurrency INTEGER NOT NULL DEFAULT 2"},
+	{table: "items", column: "locked_fields", definition: "locked_fields TEXT NOT NULL DEFAULT ''"},
+	{table: "items", column: "metadata_source", definition: "metadata_source TEXT NOT NULL DEFAULT ''"},
+	{table: "images", column: "is_locked", definition: "is_locked INTEGER NOT NULL DEFAULT 0"},
+}
+
+// migrateColumns idempotently adds newly introduced columns to existing SQLite tables
+// without losing data.
+func migrateColumns(sqlDB *sql.DB) error {
+	existing := make(map[string]map[string]bool)
+
+	for _, m := range columnMigrations {
+		cols, ok := existing[m.table]
+		if !ok {
+			var err error
+			cols, err = listTableColumns(sqlDB, m.table)
+			if err != nil {
+				return fmt.Errorf("inspect table %s columns: %w", m.table, err)
+			}
+			existing[m.table] = cols
+		}
+		if cols[m.column] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", m.table, m.definition)
+		if _, err := sqlDB.Exec(stmt); err != nil {
+			return fmt.Errorf("add column %s.%s: %w", m.table, m.column, err)
+		}
+		cols[m.column] = true
+	}
+	return nil
+}
+
+func listTableColumns(sqlDB *sql.DB, table string) (map[string]bool, error) {
+	rows, err := sqlDB.Query(fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cols, nil
+}
 
 // Open creates parent directories, opens the SQLite database in WAL mode, and runs migrations.
 func Open(dbPath string) (*Store, error) {
@@ -227,6 +317,10 @@ func Open(dbPath string) (*Store, error) {
 	if _, err := sqlDB.Exec(schemaSQL); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+	if err := migrateColumns(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate sqlite columns: %w", err)
 	}
 	return &Store{db: sqlDB}, nil
 }

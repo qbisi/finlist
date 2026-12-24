@@ -23,19 +23,31 @@ type ScanController interface {
 	Status() any
 }
 
+// ExtendedScanController extends ScanController with targeted subpath scanning,
+// single-item reprobing, and active scan cancellation.
+type ExtendedScanController interface {
+	ScanController
+	ScanPath(ctx context.Context, libraryID, subpath string) error
+	ReprobeItem(ctx context.Context, itemID string) error
+	Cancel() bool
+}
+
 // Server serves the Jellyfin 10.11 compatible REST API, Direct Play streaming/subtitle
 // endpoints, WebSocket hub, lightweight finlist admin endpoints, and optional SPA assets.
 type Server struct {
-	cfg      *config.Config
-	store    *db.Store
-	vfs      *vfs.VFS
-	images   *metadata.ImageCache
-	scanner  ScanController
-	serverID string
-	logger   *slog.Logger
-	hub      *WSHub
-	apiMux   *http.ServeMux
-	handler  http.Handler
+	cfg         *config.Config
+	store       *db.Store
+	vfs         *vfs.VFS
+	images      *metadata.ImageCache
+	scanner     ScanController
+	serverID    string
+	logger      *slog.Logger
+	hub         *WSHub
+	compatLogs  *CompatLogBuffer
+	webAuth     *vfs.WebAuthManager
+	probeClient *http.Client
+	apiMux      *http.ServeMux
+	handler     http.Handler
 
 	scanRunning atomic.Bool
 	bgCtx       context.Context
@@ -69,17 +81,20 @@ func NewServer(
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:      cfg,
-		store:    store,
-		vfs:      v,
-		images:   images,
-		scanner:  scanner,
-		serverID: serverID,
-		logger:   logger,
-		hub:      newWSHub(),
-		apiMux:   http.NewServeMux(),
-		bgCtx:    bgCtx,
-		bgCancel: bgCancel,
+		cfg:         cfg,
+		store:       store,
+		vfs:         v,
+		images:      images,
+		scanner:     scanner,
+		serverID:    serverID,
+		logger:      logger,
+		hub:         newWSHub(),
+		compatLogs:  NewCompatLogBuffer(defaultCompatLogCapacity),
+		webAuth:     vfs.NewWebAuthManager(v),
+		probeClient: newProbeHTTPClient(),
+		apiMux:      http.NewServeMux(),
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
 	}
 	s.registerRoutes()
 
@@ -91,6 +106,11 @@ func NewServer(
 // ServerID returns the persisted 32-hex server identifier.
 func (s *Server) ServerID() string {
 	return s.serverID
+}
+
+// WebAuthManager returns the server's in-memory Web Mode-1 OAuth session manager.
+func (s *Server) WebAuthManager() *vfs.WebAuthManager {
+	return s.webAuth
 }
 
 // ServeHTTP implements http.Handler.
@@ -105,8 +125,11 @@ func (s *Server) NotifyLibraryChanged(added, updated, removed []string) {
 	}
 }
 
-// Close shuts down WebSocket connections and cancels background tasks triggered by HTTP handlers.
+// Close shuts down WebSocket connections, web auth pollers, and background tasks triggered by HTTP handlers.
 func (s *Server) Close() {
+	if s.webAuth != nil {
+		s.webAuth.Close()
+	}
 	if s.bgCancel != nil {
 		s.bgCancel()
 	}
@@ -119,7 +142,7 @@ func (s *Server) Close() {
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	canonical, isAPI := canonicalizeAPIPath(r.URL.Path)
 	if isAPI {
-		canonical = preserveFinlistMountNameCase(r.URL.Path, canonical)
+		canonical = preserveFinlistParamCase(r.URL.Path, canonical)
 		clone := r.Clone(r.Context())
 		u := *r.URL
 		u.Path = canonical
@@ -272,13 +295,44 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /socket", s.handleWebSocket)
 
 	// -----------------------------------------------------------------------
-	// Admin & Library Refresh
+	// Admin, Control Panel & Library Refresh
 	// -----------------------------------------------------------------------
+	m.HandleFunc("GET /api/finlist/health", s.handleAdminHealth)
+	m.HandleFunc("GET /api/finlist/stats", s.requireAdmin(s.handlePanelStats))
+	m.HandleFunc("POST /api/finlist/cache/prune-images", s.requireAdmin(s.handlePanelPruneImages))
+	m.HandleFunc("GET /api/finlist/diagnostics/logs", s.requireAdmin(s.handlePanelDiagnosticsLogs))
+	m.HandleFunc("GET /api/finlist/sessions", s.requireAdmin(s.handlePanelListSessions))
+	m.HandleFunc("DELETE /api/finlist/sessions/{prefix}", s.requireAdmin(s.handlePanelDeleteSession))
+
 	m.HandleFunc("POST /api/finlist/scan", s.requireAdmin(s.handleAdminScan))
 	m.HandleFunc("GET /api/finlist/scan/status", s.requireAdmin(s.handleAdminScanStatus))
-	m.HandleFunc("GET /api/finlist/health", s.handleAdminHealth)
+	m.HandleFunc("POST /api/finlist/scan/cancel", s.requireAdmin(s.handlePanelCancelScan))
+	m.HandleFunc("GET /api/finlist/scan/errors", s.requireAdmin(s.handlePanelScanErrors))
+	m.HandleFunc("GET /api/finlist/ignored", s.requireAdmin(s.handlePanelListIgnored))
+	m.HandleFunc("POST /api/finlist/ignored", s.requireAdmin(s.handlePanelAddIgnored))
+	m.HandleFunc("DELETE /api/finlist/ignored", s.requireAdmin(s.handlePanelDeleteIgnored))
+
+	m.HandleFunc("GET /api/finlist/libraries", s.requireAdmin(s.handlePanelListLibraries))
+	m.HandleFunc("POST /api/finlist/libraries", s.requireAdmin(s.handlePanelCreateLibrary))
+	m.HandleFunc("PATCH /api/finlist/libraries/{id}", s.requireAdmin(s.handlePanelUpdateLibrary))
+	m.HandleFunc("DELETE /api/finlist/libraries/{id}", s.requireAdmin(s.handlePanelDeleteLibrary))
+
 	m.HandleFunc("GET /api/finlist/mounts", s.requireAdmin(s.handleAdminListMounts))
 	m.HandleFunc("POST /api/finlist/mounts/{name}/token", s.requireAdmin(s.handleAdminUpdateMountToken))
+	m.HandleFunc("POST /api/finlist/mounts/{name}/cache/clear", s.requireAdmin(s.handlePanelClearMountCache))
+	m.HandleFunc("POST /api/finlist/mounts/{name}/auth/start", s.requireAdmin(s.handlePanelMountAuthStart))
+	m.HandleFunc("GET /api/finlist/mounts/{name}/auth/poll", s.requireAdmin(s.handlePanelMountAuthPoll))
+
+	m.HandleFunc("GET /api/finlist/vfs/list", s.requireAdmin(s.handlePanelVFSList))
+	m.HandleFunc("POST /api/finlist/vfs/probe", s.requireAdmin(s.handlePanelVFSProbe))
+
+	m.HandleFunc("GET /api/finlist/media", s.requireAdmin(s.handlePanelListMedia))
+	m.HandleFunc("GET /api/finlist/items/{id}", s.requireAdmin(s.handlePanelGetItem))
+	m.HandleFunc("PATCH /api/finlist/items/{id}", s.requireAdmin(s.handlePanelUpdateItem))
+	m.HandleFunc("POST /api/finlist/items/{id}/reprobe", s.requireAdmin(s.handlePanelReprobeItem))
+	m.HandleFunc("POST /api/finlist/items/{id}/images", s.requireAdmin(s.handlePanelUploadItemImage))
+	m.HandleFunc("PATCH /api/finlist/subtitles/{id}", s.requireAdmin(s.handlePanelUpdateSubtitle))
+
 	m.HandleFunc("POST /library/refresh", s.requireAdmin(s.handleLibraryRefresh))
 
 	// Explicit JSON 404 fallback for unmatched API paths.
@@ -287,8 +341,9 @@ func (s *Server) registerRoutes() {
 	})
 }
 
-func preserveFinlistMountNameCase(rawPath, canonical string) string {
-	if !strings.HasPrefix(canonical, "/api/finlist/mounts/") {
+func preserveFinlistParamCase(rawPath, canonical string) string {
+	if !strings.HasPrefix(canonical, "/api/finlist/mounts/") &&
+		!strings.HasPrefix(canonical, "/api/finlist/sessions/") {
 		return canonical
 	}
 	rawSegs := strings.Split(strings.TrimPrefix(rawPath, "/"), "/")

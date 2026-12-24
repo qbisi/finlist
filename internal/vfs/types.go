@@ -116,6 +116,13 @@ type Driver interface {
 	Link(ctx context.Context, obj Obj) (*Link, error)
 }
 
+// WritableDriver is an optional interface reserved for future opt-in cloud rename/move support.
+type WritableDriver interface {
+	Rename(ctx context.Context, relPath, newName string) error
+	Move(ctx context.Context, srcRelPath, dstDirRelPath string) error
+	Mkdir(ctx context.Context, relPath string) error
+}
+
 // AuthStatusProvider is optionally implemented by drivers that report runtime authorization state.
 type AuthStatusProvider interface {
 	AuthStatus() MountStatus

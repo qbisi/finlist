@@ -323,6 +323,28 @@ func (v *VFS) MountStatus(mountName string) (MountStatus, error) {
 	return mountStatusForEntry(m), nil
 }
 
+// GetMountConfig returns a copy of the non-secret configuration for the named mount.
+// Sensitive fields (ClientSecret and RefreshToken) are redacted.
+func (v *VFS) GetMountConfig(mountName string) (config.MountConfig, bool) {
+	m := v.findMountByName(mountName)
+	if m == nil {
+		return config.MountConfig{}, false
+	}
+	cfg := m.cfg
+	cfg.ClientSecret = ""
+	cfg.RefreshToken = ""
+	if cfg.Type == "onedrive" && strings.TrimSpace(cfg.Region) == "" {
+		cfg.Region = "global"
+	}
+	if cfg.Type == "189pc" && strings.TrimSpace(cfg.CloudType) == "" {
+		cfg.CloudType = "personal"
+	}
+	if len(m.cfg.Targets) > 0 {
+		cfg.Targets = append([]string(nil), m.cfg.Targets...)
+	}
+	return cfg, true
+}
+
 // UpdateMountToken hot-updates an OAuth mount's refresh/access token in memory and
 // persists it via TokenStore, then invalidates all VFS caches.
 func (v *VFS) UpdateMountToken(ctx context.Context, mountName, refreshToken, accessToken string, expiresAt time.Time) error {
@@ -827,6 +849,46 @@ func (v *VFS) InvalidateDir(p string) {
 			entry.cacheMu.Unlock()
 		}
 	}
+}
+
+// ClearMountCache validates that mountName exists and clears cached directory
+// listings and streaming links for that mount (as well as driver-internal path
+// caches and any alias mounts that may project it). Returns ErrNotFound if the
+// mount does not exist.
+func (v *VFS) ClearMountCache(mountName string) error {
+	m := v.findMountByName(mountName)
+	if m == nil {
+		return fmt.Errorf("%w: mount %q", ErrNotFound, mountName)
+	}
+
+	m.cacheMu.Lock()
+	clear(m.dirCache)
+	clear(m.linkCache)
+	m.cacheMu.Unlock()
+
+	switch drv := m.driver.(type) {
+	case *Cloud189Driver:
+		drv.objMu.Lock()
+		clear(drv.objCache)
+		drv.objMu.Unlock()
+	case *GDriveDriver:
+		drv.idMu.Lock()
+		clear(drv.idCache)
+		drv.idMu.Unlock()
+	}
+
+	// Also clear cached listings on alias mounts since they may project this mount.
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	for _, entry := range v.mounts {
+		if entry != m && entry.cfg.Type == "alias" {
+			entry.cacheMu.Lock()
+			clear(entry.dirCache)
+			clear(entry.linkCache)
+			entry.cacheMu.Unlock()
+		}
+	}
+	return nil
 }
 
 // InvalidateAll clears all directory and link caches across every mount.
