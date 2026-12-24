@@ -151,6 +151,14 @@ const adminSections = computed<MenuOptions[][]>(() => {
   return [
     [
       {
+        icon: 'i-mdi:tune-variant',
+        name: t('finlistAdminTitle'),
+        description: t('finlistAdminDescription'),
+        link: '/admin'
+      }
+    ],
+    [
+      {
         icon: 'i-mdi:server',
         name: t('server'),
         description: t('serverSettingsDescription'),

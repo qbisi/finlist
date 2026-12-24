@@ -37,6 +37,20 @@
           </template>
         </VListItem>
       </template>
+      <template v-if="adminItems?.length">
+        <VDivider class="uno-my-2" />
+        <VListItem
+          v-for="adminItem in adminItems"
+          :key="adminItem.title"
+          :to="adminItem.to"
+          :title="adminItem.title">
+          <template #prepend>
+            <JIcon
+              class="uno-min-w-10"
+              :class="adminItem.icon" />
+          </template>
+        </VListItem>
+      </template>
     </VList>
     <template #append>
       <VList nav>
@@ -49,6 +63,7 @@
 <script setup lang="ts">
 import { computed, inject, type Ref } from 'vue';
 import { useTranslation } from 'i18next-vue';
+import type { RouteLocationRaw } from 'vue-router';
 import type { RouteNamedMap } from 'vue-router/auto-routes';
 import type { getLibraryIcon } from '#/utils/items.ts';
 import { transparencyEffects } from '#/store/index.ts';
@@ -60,9 +75,16 @@ export interface DrawerItem {
   to: keyof RouteNamedMap;
 }
 
-const { order, drawerItems } = defineProps<{
+export interface AdminDrawerItem {
+  icon: string;
+  title: string;
+  to: RouteLocationRaw;
+}
+
+const { order, drawerItems, adminItems } = defineProps<{
   order?: number;
   drawerItems: DrawerItem[];
+  adminItems?: AdminDrawerItem[];
 }>();
 
 const { t } = useTranslation();
