@@ -3,6 +3,7 @@
  */
 
 import {
+  isChromiumBased,
   isEdge,
   isTizen,
   isTv,
@@ -39,16 +40,12 @@ export function canPlayHlsWithMSE(): boolean {
  * Determines if the browser can play Mkvs
  */
 export function hasMkvSupport(videoTestElement: HTMLVideoElement): boolean {
-  if (isTv()) {
+  if (isTv() || isChromiumBased() || isEdge()) {
     return true;
   }
 
-  if (
+  return !!(
     videoTestElement.canPlayType('video/x-matroska').replace(/no/, '')
     || videoTestElement.canPlayType('video/mkv').replace(/no/, '')
-  ) {
-    return true;
-  }
-
-  return !!isEdge();
+  );
 }

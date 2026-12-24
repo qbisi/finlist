@@ -33,7 +33,7 @@ class SubtitleSettingsStore extends SyncedStore<SubtitleSettingsState, KeysOfUni
     super({
       storeKey: 'subtitleSettings',
       defaultState: () => ({
-        enabled: false,
+        enabled: true,
         fontFamily: 'auto',
         fontSize: 1.5,
         positionFromBottom: 10,

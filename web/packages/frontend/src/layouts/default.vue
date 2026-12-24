@@ -8,7 +8,6 @@
       <slot />
     </div>
   </JMain>
-  <AudioControls />
   <MiniVideoPlayer
     v-if="
       playbackManager.isVideo.value
@@ -21,7 +20,7 @@ import { computed, provide, ref, watch } from 'vue';
 import { useDisplay } from 'vuetify';
 import type { DrawerItem } from '#/components/Layout/Navigation/NavigationDrawer.vue';
 import { playbackManager } from '#/store/playback-manager.ts';
-import { fetchIndexPage, getLibraryIcon } from '#/utils/items.ts';
+import { fetchIndexPage, getLibraryIcon, isSupportedCollectionType } from '#/utils/items.ts';
 
 const display = useDisplay();
 const navDrawer = ref(!display.mobile.value);
@@ -29,13 +28,15 @@ const navDrawer = ref(!display.mobile.value);
 const { views } = await fetchIndexPage();
 
 const drawerItems = computed<DrawerItem[]>(() => {
-  return views.value.map((view: BaseItemDto) => {
-    return {
-      icon: getLibraryIcon(view.CollectionType),
-      title: view.Name ?? '',
-      to: `/library/${view.Id}`
-    };
-  });
+  return views.value
+    .filter((view: BaseItemDto) => isSupportedCollectionType(view.CollectionType))
+    .map((view: BaseItemDto) => {
+      return {
+        icon: getLibraryIcon(view.CollectionType),
+        title: view.Name ?? '',
+        to: `/library/${view.Id}`
+      };
+    });
 });
 
 watch(display.mobile, () => {

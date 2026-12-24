@@ -65,16 +65,33 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
   private _asssub: ASSSUB | undefined;
   private _pgssub: PgsRenderer | undefined;
 
+  private readonly _buildSubtitleUrl = (deliveryUrl: string | null | undefined): string | undefined => {
+    if (!remote.sdk.api?.basePath || !deliveryUrl) {
+      return;
+    }
+
+    const baseUrl = `${remote.sdk.api.basePath}${deliveryUrl}`;
+    const token = remote.auth.currentUserToken.value;
+
+    if (!token || baseUrl.includes('api_key=')) {
+      return baseUrl;
+    }
+
+    const separator = baseUrl.includes('?') ? '&' : '?';
+
+    return `${baseUrl}${separator}api_key=${encodeURIComponent(token)}`;
+  };
+
   /**
    * Logic for applying custom subtitle track.
    *
    * Returns false if subtitle delivery method isn't external
-   * or if device is iOS/Android.
+   * or if device is iOS/Android without Fullscreen API.
    */
-  private readonly _useCustomSubtitleTrack = computed(() =>
-    !isNil(playbackManager.currentSubtitleTrack)
+  public readonly useCustomSubtitleTrack = computed(() =>
+    !isNil(playbackManager.currentSubtitleTrack.value)
     && subtitleSettings.state.value.enabled
-    && playbackManager.currentSubtitleTrack.value?.DeliveryMethod === SubtitleDeliveryMethod.External
+    && playbackManager.currentSubtitleTrack.value.DeliveryMethod === SubtitleDeliveryMethod.External
     /**
      * If useFullscreen isn't supported we can assume the media player is Safari iOS
      * in this case we wouldn't apply a custom subtitle track, since it cannot
@@ -84,12 +101,7 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
   );
 
   public readonly currentItemParsedSubtitleTracks = computed(() =>
-  /**
-   * TODO: There is currently a bug in Jellyfin server when adding external subtitles
-   * may play the incorrect subtitle
-   * https://github.com/jellyfin/jellyfin/issues/13198
-   */
-    playbackManager.currentMediaSource.value?.MediaStreams?.filter(
+    playbackManager.currentPlaybackMediaSource.value?.MediaStreams?.filter(
       sub =>
         sub.Type === MediaStreamType.Subtitle
         && (sub.DeliveryMethod === SubtitleDeliveryMethod.Encode
@@ -97,16 +109,15 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
     )
       .map(
         (stream, index) => ({
-          srcIndex: index,
-          ...stream
+          ...stream,
+          srcIndex: stream.Index ?? index
         })
       )
       .map(sub => ({
         label: sub.DisplayTitle ?? 'Undefined',
         src:
           sub.DeliveryMethod === SubtitleDeliveryMethod.External
-          && remote.sdk.api?.basePath && sub.DeliveryUrl
-            ? `${remote.sdk.api.basePath}${sub.DeliveryUrl}`
+            ? this._buildSubtitleUrl(sub.DeliveryUrl)
             : undefined,
         srcLang: sub.Language ?? undefined,
         type: sub.DeliveryMethod ?? SubtitleDeliveryMethod.Drop,
@@ -118,25 +129,15 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
   /**
    * Filters the external subtitle tracks
    */
-  public readonly currentItemExternalParsedSubtitleTracks = computed(() =>
-    this.currentItemParsedSubtitleTracks.value?.filter(
-      sub => !isNil(sub.codec) && !isNil(sub.src)
-    )
+  public readonly currentItemExternalParsedSubtitleTracks = computed<PlaybackExternalTrack[] | undefined>(() =>
+    this.currentItemParsedSubtitleTracks.value
+      ?.filter(sub => !isNil(sub.codec) && !isNil(sub.src))
+      .map(sub => ({
+        ...sub,
+        src: sub.src!,
+        codec: sub.codec!
+      }))
   );
-
-  public readonly currentExternalSubtitleTrack = computedAsync(async () => {
-    const el = this.currentItemExternalParsedSubtitleTracks.value?.find(
-      sub => sub.srcIndex === playbackManager.currentSubtitleTrack.value?.Index
-    ) as SubtitleExternalTrack;
-
-    if (this._useCustomSubtitleTrack.value) {
-      const data = await runGenericWorkerFunc('parseVttFile')(el.src);
-
-      el.parsed = data;
-    }
-
-    return el;
-  });
 
   public readonly currentItemVttParsedSubtitleTracks = computed(() =>
     this.currentItemExternalParsedSubtitleTracks.value?.filter(
@@ -173,6 +174,24 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
     this.currentItemPgsParsedSubtitleTracks.value?.some(s => s.srcIndex === playbackManager.currentSubtitleTrack.value?.Index)
   );
 
+  public readonly currentExternalSubtitleTrack = computedAsync<SubtitleExternalTrack | undefined>(async () => {
+    const el = this.currentItemExternalParsedSubtitleTracks.value?.find(
+      sub => sub.srcIndex === playbackManager.currentSubtitleTrack.value?.Index
+    );
+
+    if (!el) {
+      return;
+    }
+
+    const track: SubtitleExternalTrack = { ...el };
+
+    if (this.useCustomSubtitleTrack.value && this._usingVtt.value) {
+      track.parsed = await runGenericWorkerFunc('parseVttFile')(track.src);
+    }
+
+    return track;
+  });
+
   /**
    * == ACTIONS ==
    */
@@ -188,7 +207,7 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
     const axios = remote.sdk.api?.axiosInstance;
 
     return {
-      [trackSrc]: (await axios!.get(trackSrc)).data as string
+      [trackSrc]: (await axios!.get<string>(trackSrc, { responseType: 'text' })).data
     };
   };
 
@@ -259,13 +278,20 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
     }
 
     const subtitleTrack = this.currentExternalSubtitleTrack.value;
+    const vttTrackIndex = this.currentItemVttParsedSubtitleTracks.value?.findIndex(
+      sub => sub.srcIndex === subtitleTrack.srcIndex
+    ) ?? -1;
 
     /**
      * Check if client is able to display custom subtitle track
-     * otherwise show default subtitle track
+     * otherwise show native same-origin subtitle track
      */
-    if (!this._useCustomSubtitleTrack.value && !isNil(mediaElementRef.value.textTracks[subtitleTrack.srcIndex])) {
-      mediaElementRef.value.textTracks[subtitleTrack.srcIndex].mode = 'showing';
+    if (
+      !this.useCustomSubtitleTrack.value
+      && vttTrackIndex >= 0
+      && !isNil(mediaElementRef.value.textTracks[vttTrackIndex])
+    ) {
+      mediaElementRef.value.textTracks[vttTrackIndex].mode = 'showing';
     }
   };
 
@@ -340,7 +366,7 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
     );
 
     /**
-     * We need to destroy JASSUB so the canvas can be recreated in the other view
+     * We need to destroy ASS/PGS renderers so the canvas can be recreated in the other view
      */
     watch(videoContainerRef, () => {
       if (!videoContainerRef.value) {
@@ -348,8 +374,8 @@ class PlayerElementStore extends CommonStore<PlayerElementState, 'isStretched' |
       }
     }, { flush: 'sync' });
 
-    watch([playbackManager.currentSubtitleTrack, videoContainerRef], async (newVal) => {
-      if (newVal[1]) {
+    watch([playbackManager.currentSubtitleTrack, this.currentExternalSubtitleTrack, videoContainerRef], async (newVal) => {
+      if (newVal[2]) {
         await this.applyCurrentSubtitle();
       }
     }, { flush: 'post' });

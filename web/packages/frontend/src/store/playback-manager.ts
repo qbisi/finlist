@@ -154,7 +154,7 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
     get: () => {
       if (!isNil(this._state.value.mediaSourceIndexes.video)
       ) {
-        return this.currentMediaSource.value?.MediaStreams?.find(
+        return this.currentPlaybackMediaSource.value?.MediaStreams?.find(
           stream =>
             stream.Type === MediaStreamType.Video
             && stream.Index === this._state.value.mediaSourceIndexes.video
@@ -168,7 +168,7 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
     get: () => {
       if (!isNil(this._state.value.mediaSourceIndexes.audio)
       ) {
-        return this.currentMediaSource.value?.MediaStreams?.find(
+        return this.currentPlaybackMediaSource.value?.MediaStreams?.find(
           stream =>
             stream.Type === MediaStreamType.Audio
             && stream.Index === this._state.value.mediaSourceIndexes.audio
@@ -182,7 +182,7 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
     get: () => {
       if (!isNil(this._state.value.mediaSourceIndexes.subtitle)
       ) {
-        return this.currentMediaSource.value?.MediaStreams?.find(
+        return this.currentPlaybackMediaSource.value?.MediaStreams?.find(
           stream =>
             stream.Type === MediaStreamType.Subtitle
             && stream.Index === this._state.value.mediaSourceIndexes.subtitle
@@ -238,8 +238,7 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
         await remote.sdk.newUserApi(getMediaInfoApi).getPostedPlaybackInfo({
           itemId: this.currentItem.value.Id,
           userId: remote.auth.currentUserId.value,
-          autoOpenLiveStream: true,
-          maxStreamingBitrate: this._state.value.maxStreamingBitrate,
+          autoOpenLiveStream: false,
           playbackInfoDto: { DeviceProfile: playbackProfile },
           mediaSourceId: this.currentMediaSource.value.Id,
           audioStreamIndex: this._state.value.mediaSourceIndexes.audio,
@@ -255,6 +254,10 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
       useSnackbar(i18next.t('cantPlayItem'), 'error');
     }
   }
+  );
+
+  public readonly currentPlaybackMediaSource = computed(() =>
+    this._currentPlaybackInfo.value?.MediaSources?.[0] ?? this.currentMediaSource.value
   );
 
   public readonly currentSourceUrl = computed(() =>
@@ -305,7 +308,7 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
    * Get current's item audio tracks
    */
   public readonly currentItemAudioTracks = computed(() =>
-    this.currentMediaSource.value?.MediaStreams?.filter(
+    this.currentPlaybackMediaSource.value?.MediaStreams?.filter(
       stream => stream.Type === MediaStreamType.Audio
     )
   );
@@ -314,7 +317,7 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
    * Get current's item subtitle tracks
    */
   public readonly currentItemSubtitleTracks = computed(() =>
-    this.currentMediaSource.value?.MediaStreams?.filter(
+    this.currentPlaybackMediaSource.value?.MediaStreams?.filter(
       stream => stream.Type === MediaStreamType.Subtitle
     )
   );
@@ -743,39 +746,37 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
 
   public readonly getItemPlaybackUrl = (
     mediaSource = this.currentMediaSource.value,
-    mediaType = this._currentlyPlayingMediaType.value
+    mediaType = this._currentlyPlayingMediaType.value ?? this.currentlyPlayingMediaType.value
   ): string | undefined => {
     if (
-      remote.sdk.api?.basePath
-      && remote.auth.currentUserToken.value
-      && mediaType
-      && mediaSource?.SupportsDirectStream
-      && mediaSource.Type
-      && mediaSource.Id
-      && mediaSource.Container
+      !(remote.sdk.api?.basePath
+        && remote.auth.currentUserToken.value
+        && mediaType
+        && (mediaSource?.SupportsDirectPlay || mediaSource?.SupportsDirectStream)
+        && mediaSource.Type
+        && mediaSource.Id
+        && mediaSource.Container)
     ) {
-      const directOptions: Record<string, string> = {
-        Static: String(true),
-        mediaSourceId: mediaSource.Id,
-        deviceId: remote.sdk.deviceInfo.id,
-        api_key: remote.auth.currentUserToken.value,
-        Tag: mediaSource.ETag ?? '',
-        LiveStreamId: mediaSource.LiveStreamId ?? ''
-      };
-
-      const parameters = new URLSearchParams(directOptions).toString();
-
-      if (mediaType === 'Video') {
-        // @ts-expect-error - There's an API mismatch here
-        mediaType = 'Videos';
-      }
-
-      return `${remote.sdk.api.basePath}/${mediaType}/${mediaSource.Id}/stream.${mediaSource.Container}?${parameters}`;
+      return;
     }
 
-    if (remote.sdk.api?.basePath && mediaSource?.SupportsTranscoding && mediaSource.TranscodingUrl) {
-      return `${remote.sdk.api.basePath}${mediaSource.TranscodingUrl}`;
+    const directOptions: Record<string, string> = {
+      Static: String(true),
+      mediaSourceId: mediaSource.Id,
+      deviceId: remote.sdk.deviceInfo.id,
+      api_key: remote.auth.currentUserToken.value,
+      Tag: mediaSource.ETag ?? '',
+      LiveStreamId: mediaSource.LiveStreamId ?? ''
+    };
+
+    const parameters = new URLSearchParams(directOptions).toString();
+
+    if (mediaType === 'Video') {
+      // @ts-expect-error - There's an API mismatch here
+      mediaType = 'Videos';
     }
+
+    return `${remote.sdk.api.basePath}/${mediaType}/${mediaSource.Id}/stream.${mediaSource.Container}?${parameters}`;
   };
 
   public constructor() {
@@ -962,6 +963,15 @@ class PlaybackManagerStore extends CommonStore<PlaybackManagerState> {
 
       if (this._currentPlaybackInfo.value?.ErrorCode) {
         this._state.value.status = PlaybackStatus.Error;
+      } else if (
+        this._currentPlaybackInfo.value
+        && this.currentItem.value
+        && !this.currentSourceUrl.value
+      ) {
+        this._state.value.status = PlaybackStatus.Error;
+        useSnackbar(i18next.t('unsupportedDirectPlayFormat'), 'error', {
+          timeout: 12_000
+        });
       }
     });
 

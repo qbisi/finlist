@@ -429,6 +429,7 @@
   "unknownTitle": "未知标题",
   "unliked": "不喜欢",
   "unplayed": "未播放",
+  "unsupportedDirectPlayFormat": "当前浏览器不支持直接播放该媒体格式或编码（建议使用 Chrome/Edge 或 Findroid 播放，或复制流地址用外部播放器打开）。",
   "userImage": "用户头像",
   "userName": "用户名",
   "userSettingsDescription": "管理用户及其权限",

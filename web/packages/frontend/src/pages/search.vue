@@ -15,24 +15,8 @@
           {{ $t('shows') }}
         </VTab>
         <VTab
-          :disabled="albums.length <= 0">
-          {{ $t('albums') }}
-        </VTab>
-        <VTab
-          :disabled="tracks.length <= 0">
-          {{ $t('songs') }}
-        </VTab>
-        <VTab
-          :disabled="books.length <= 0">
-          {{ $t('books') }}
-        </VTab>
-        <VTab
           :disabled="people.length <= 0">
           {{ $t('people') }}
-        </VTab>
-        <VTab
-          :disabled="artists.length <= 0">
-          {{ $t('artists') }}
         </VTab>
       </VTabs>
     </VAppBar>
@@ -49,19 +33,7 @@
               <ItemGrid :items="series" />
             </VWindowItem>
             <VWindowItem>
-              <ItemGrid :items="albums" />
-            </VWindowItem>
-            <VWindowItem>
-              <ItemGrid :items="tracks" />
-            </VWindowItem>
-            <VWindowItem>
-              <ItemGrid :items="books" />
-            </VWindowItem>
-            <VWindowItem>
               <ItemGrid :items="people" />
-            </VWindowItem>
-            <VWindowItem>
-              <ItemGrid :items="artists" />
             </VWindowItem>
           </VWindow>
         </VCol>
@@ -111,10 +83,6 @@ const [
       includeItemTypes: [
         BaseItemKind.Movie,
         BaseItemKind.Series,
-        BaseItemKind.Audio,
-        BaseItemKind.MusicAlbum,
-        BaseItemKind.Book,
-        BaseItemKind.MusicArtist,
         BaseItemKind.Person
       ],
       recursive: true
@@ -169,18 +137,6 @@ const movies = computed(() =>
 );
 const series = computed(() =>
   items.value.filter(item => item.Type === BaseItemKind.Series)
-);
-const albums = computed(() =>
-  items.value.filter(item => item.Type === BaseItemKind.MusicAlbum)
-);
-const tracks = computed(() =>
-  items.value.filter(item => item.Type === BaseItemKind.Audio)
-);
-const books = computed(() =>
-  items.value.filter(item => item.Type === BaseItemKind.Book)
-);
-const artists = computed(() =>
-  items.value.filter(item => item.Type === BaseItemKind.MusicArtist)
 );
 const people = computed(() => items.value.filter(item => item.Type === BaseItemKind.Person));
 </script>

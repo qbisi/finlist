@@ -65,7 +65,6 @@ import { useRoute, useRouter } from 'vue-router';
 import { isNil, isStr } from '@jellyfin-vue/shared/validation';
 import {
   canIdentify,
-  canInstantMix,
   canRefreshMetadata,
   canResume,
   getItemDownloadUrl,
@@ -227,20 +226,6 @@ const addToQueueAction = {
   action: async (): Promise<void> => {
     await playbackManager.addToQueue(item);
     useSnackbar(t('addedToQueue'), 'success');
-  }
-};
-const instantMixAction = {
-  title: t('instantMix'),
-  icon: 'i-mdi:disc',
-  action: async (): Promise<void> => {
-    if (item.Id) {
-      try {
-        await playbackManager.instantMixFromItem(item.Id);
-        useSnackbar(t('instantMixQueued'), 'success');
-      } catch {
-        useSnackbar(errorMessage, 'error');
-      }
-    }
   }
 };
 /**
@@ -423,10 +408,6 @@ function getPlaybackOptions(): MenuOption[] {
     }
 
     playbackOptions.push(addToQueueAction);
-  }
-
-  if (canInstantMix(item) && playbackManager.currentItem.value) {
-    playbackOptions.push(instantMixAction);
   }
 
   return playbackOptions;

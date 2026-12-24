@@ -3,7 +3,6 @@
  */
 
 import {
-  isApple,
   isTizen,
   isTizen55,
   isTv,
@@ -31,25 +30,7 @@ export function hasH264Support(videoTestElement: HTMLVideoElement): boolean {
  * @returns Determines if browser has H265 support
  */
 export function hasH265Support(videoTestElement: HTMLVideoElement): boolean {
-  if (isTv()) {
-    return true;
-  }
-
-  return !!(
-    videoTestElement.canPlayType
-    && (videoTestElement
-      .canPlayType('video/mp4; codecs="hvc1.1.L120"')
-      .replace(/no/, '')
-      || videoTestElement
-        .canPlayType('video/mp4; codecs="hev1.1.L120"')
-        .replace(/no/, '')
-        || videoTestElement
-          .canPlayType('video/mp4; codecs="hvc1.1.0.L120"')
-          .replace(/no/, '')
-          || videoTestElement
-            .canPlayType('video/mp4; codecs="hev1.1.0.L120"')
-            .replace(/no/, ''))
-  );
+  return hasHevcSupport(videoTestElement);
 }
 
 /**
@@ -76,7 +57,13 @@ export function hasHevcSupport(videoTestElement: HTMLVideoElement): boolean {
           .replace(/no/, '')
           || videoTestElement
             .canPlayType('video/mp4; codecs="hev1.1.0.L120"')
-            .replace(/no/, ''))
+            .replace(/no/, '')
+            || videoTestElement
+              .canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')
+              .replace(/no/, '')
+              || videoTestElement
+                .canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
+                .replace(/no/, ''))
   );
 }
 
@@ -153,10 +140,7 @@ export function getSupportedMP4VideoCodecs(
     codecs.push('h264');
   }
 
-  if (
-    hasHevcSupport(videoTestElement) // Safari is lying on HDR and 60fps videos, use fMP4 instead
-    && !isApple()
-  ) {
+  if (hasHevcSupport(videoTestElement)) {
     codecs.push('hevc');
   }
 
