@@ -139,24 +139,6 @@ const userItems = computed<MenuOptions[]>(() => {
       link: '/settings/account'
     },
     {
-      icon: 'i-mdi:home',
-      name: t('homeScreen'),
-      description: t('homeScreenSettingsDescription'),
-      link: undefined
-    },
-    {
-      icon: 'i-mdi:play-pause',
-      name: t('playback'),
-      description: t('playbackSettingsDescription'),
-      link: undefined
-    },
-    {
-      icon: 'i-mdi:disc-player',
-      name: t('mediaPlayers'),
-      description: t('mediaPlayersSettingsDescription'),
-      link: undefined
-    },
-    {
       icon: 'i-mdi:subtitles',
       name: t('subtitles'),
       description: t('subtitlesSettingsDescription'),
@@ -179,12 +161,6 @@ const adminSections = computed<MenuOptions[][]>(() => {
         name: t('devices'),
         description: t('devicesSettingsDescription'),
         link: '/settings/devices'
-      },
-      {
-        icon: 'i-mdi:library-shelves',
-        name: t('libraries'),
-        description: t('librariesSettingsDescription'),
-        link: undefined
       }
     ],
     [
@@ -199,52 +175,6 @@ const adminSections = computed<MenuOptions[][]>(() => {
         name: t('apiKeys'),
         description: t('apiKeysSettingsDescription'),
         link: '/settings/apikeys'
-      }
-    ],
-    [
-      {
-        icon: 'i-mdi:play-network',
-        name: t('transcodingAndStreaming'),
-        description: t('transcodingSettingsDescription'),
-        link: undefined
-      },
-      {
-        icon: 'i-mdi:dlna',
-        name: t('dlna'),
-        description: t('dlnaSettingsDescription'),
-        link: undefined
-      },
-      {
-        icon: 'i-mdi:television-classic',
-        name: t('liveTv'),
-        description: t('liveTvSettingsDescription'),
-        link: undefined
-      },
-      {
-        icon: 'i-mdi:network',
-        name: t('networking'),
-        description: t('networkingSettingsDescription'),
-        link: undefined
-      }
-    ],
-    [
-      {
-        icon: 'i-mdi:puzzle',
-        name: t('plugins'),
-        description: t('pluginsSettingsDescription'),
-        link: undefined
-      },
-      {
-        icon: 'i-mdi:calendar-clock',
-        name: t('scheduledTasks'),
-        description: t('scheduledTasksSettingsDescription'),
-        link: undefined
-      },
-      {
-        icon: 'i-mdi:bell',
-        name: t('notifications'),
-        description: t('notificationsSettingsDescription'),
-        link: undefined
       },
       {
         icon: 'i-mdi:text-box',

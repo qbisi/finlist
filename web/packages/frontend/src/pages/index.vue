@@ -21,21 +21,11 @@
   </div>
 </template>
 
-<script lang="ts">
-const excludeViewTypes = new Set([
-  'playlists',
-  'livetv',
-  'boxsets',
-  'channels'
-]);
-</script>
-
 <script setup lang="ts">
 import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client';
 import { computed } from 'vue';
 import { useTranslation } from 'i18next-vue';
-import { isNil } from '@jellyfin-vue/shared/validation';
-import { CardShapes, fetchIndexPage, getShapeFromCollectionType } from '#/utils/items.ts';
+import { CardShapes, fetchIndexPage, getShapeFromCollectionType, isSupportedCollectionType } from '#/utils/items.ts';
 import { usePageTitle } from '#/composables/page-title.ts';
 
 definePage({
@@ -60,20 +50,17 @@ usePageTitle(() => t('home'));
 
 const { carousel, nextUp, views, resumeVideo, latestPerLibrary } = await fetchIndexPage();
 
-const latestMediaSections = computed(() => {
-  return views.value.map((userView) => {
-    if (
-      userView.CollectionType
-      && !excludeViewTypes.has(userView.CollectionType)
-    ) {
-      return {
-        title: t('latestLibrary', { libraryName: userView.Name }),
-        libraryId: userView.Id ?? '',
-        shape: getShapeFromCollectionType(userView.CollectionType),
-        type: 'latestmedia'
-      };
-    }
-  }).filter((i): i is HomeSection => !isNil(i));
+const supportedViews = computed(() =>
+  views.value.filter(view => isSupportedCollectionType(view.CollectionType))
+);
+
+const latestMediaSections = computed<HomeSection[]>(() => {
+  return supportedViews.value.map(userView => ({
+    title: t('latestLibrary', { libraryName: userView.Name }),
+    libraryId: userView.Id ?? '',
+    shape: getShapeFromCollectionType(userView.CollectionType),
+    type: 'latestmedia'
+  }));
 });
 
 const homeSections = computed<HomeSection[]>(() => {
@@ -118,7 +105,7 @@ const homeSections = computed<HomeSection[]>(() => {
 function getHomeSectionContent(section: HomeSection): BaseItemDto[] {
   switch (section.type) {
     case 'libraries': {
-      return views.value;
+      return supportedViews.value;
     }
     case 'resumevideo': {
       return resumeVideo.value;

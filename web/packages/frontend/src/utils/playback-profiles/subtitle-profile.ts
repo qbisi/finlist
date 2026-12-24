@@ -19,6 +19,10 @@ export function getSubtitleProfiles(): SubtitleProfile[] {
       Method: SubtitleDeliveryMethod.External
     },
     {
+      Format: 'srt',
+      Method: SubtitleDeliveryMethod.External
+    },
+    {
       Format: 'ass',
       Method: SubtitleDeliveryMethod.External
     },

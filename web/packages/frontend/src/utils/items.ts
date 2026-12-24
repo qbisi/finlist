@@ -32,6 +32,17 @@ export const validLibraryTypes: BaseItemKind[] = [
   BaseItemKind.PhotoAlbum
 ];
 
+export const supportedCollectionTypes = new Set(['movies', 'tvshows']);
+
+/**
+ * Checks if a library collection type is supported by finlist (Movies & TV Shows only)
+ */
+export function isSupportedCollectionType(
+  collectionType: string | null | undefined
+): boolean {
+  return !!collectionType && supportedCollectionTypes.has(collectionType.toLowerCase());
+}
+
 export const validPersonTypes = [
   'Actor',
   'Director',

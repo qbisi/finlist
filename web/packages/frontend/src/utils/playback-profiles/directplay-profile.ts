@@ -11,7 +11,6 @@ import { getSupportedMP4AudioCodecs } from './helpers/mp4-audio-formats.ts';
 import { hasMkvSupport } from './helpers/transcoding-formats.ts';
 import { getSupportedWebMAudioCodecs } from './helpers/webm-audio-formats.ts';
 import { getSupportedWebMVideoCodecs } from './helpers/webm-video-formats.ts';
-import { getSupportedAudioCodecs } from './helpers/audio-formats.ts';
 
 /**
  * Returns a valid DirectPlayProfile for the current platform.
@@ -48,60 +47,16 @@ export function getDirectPlayProfiles(
     });
   }
 
-  if (hasMkvSupport(videoTestElement) && mp4VideoCodecs.length) {
+  const mkvVideoCodecs = [...new Set([...mp4VideoCodecs, ...webmVideoCodecs])];
+  const mkvAudioCodecs = [...new Set([...mp4AudioCodecs, ...webmAudioCodecs])];
+
+  if (hasMkvSupport(videoTestElement) && mkvVideoCodecs.length) {
     DirectPlayProfiles.push({
       Container: 'mkv',
       Type: DlnaProfileType.Video,
-      VideoCodec: mp4VideoCodecs.join(','),
-      AudioCodec: mp4AudioCodecs.join(',')
+      VideoCodec: mkvVideoCodecs.join(','),
+      AudioCodec: mkvAudioCodecs.join(',')
     });
-  }
-
-  const supportedAudio = [
-    'opus',
-    'mp3',
-    'mp2',
-    'aac',
-    'flac',
-    'alac',
-    'webma',
-    'wma',
-    'wav',
-    'ogg',
-    'oga'
-  ];
-
-  for (const audioFormat of supportedAudio.filter(format =>
-    getSupportedAudioCodecs(format)
-  )) {
-    DirectPlayProfiles.push({
-      Container: audioFormat,
-      Type: DlnaProfileType.Audio
-    });
-
-    if (audioFormat === 'opus' || audioFormat === 'webma') {
-      DirectPlayProfiles.push({
-        Container: 'webm',
-        Type: DlnaProfileType.Audio,
-        AudioCodec: audioFormat
-      });
-    }
-
-    // Aac also appears in the m4a and m4b container
-    if (audioFormat === 'aac' || audioFormat === 'alac') {
-      DirectPlayProfiles.push(
-        {
-          Container: 'm4a',
-          AudioCodec: audioFormat,
-          Type: DlnaProfileType.Audio
-        },
-        {
-          Container: 'm4b',
-          AudioCodec: audioFormat,
-          Type: DlnaProfileType.Audio
-        }
-      );
-    }
   }
 
   return DirectPlayProfiles;

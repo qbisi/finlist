@@ -25,9 +25,6 @@
               <JIcon class="i-mdi:chevron-down" />
             </VBtn>
           </div>
-          <div class="uno-ml-auto uno-flex">
-            <CastButton />
-          </div>
         </div>
       </div>
       <div class="pl-s pr-s osd-bottom pb-s">

@@ -55,16 +55,6 @@
         </VTab>
         <VTab
           :value="2"
-          :disabled="books.length === 0">
-          {{ $t('books') }}
-        </VTab>
-        <VTab
-          :value="3"
-          :disabled="photos.length === 0">
-          {{ $t('photos') }}
-        </VTab>
-        <VTab
-          :value="4"
           :disabled="!item.Overview">
           {{ $t('information') }}
         </VTab>
@@ -85,18 +75,6 @@
             no-virtual />
         </VWindowItem>
         <VWindowItem :value="2">
-          <ItemGrid
-            :items="books"
-            large
-            no-virtual />
-        </VWindowItem>
-        <VWindowItem :value="3">
-          <ItemGrid
-            :items="photos"
-            large
-            no-virtual />
-        </VWindowItem>
-        <VWindowItem :value="4">
           <VRow>
             <VCol
               cols="12"
@@ -184,15 +162,13 @@ import { useItemPageTitle } from '#/composables/page-title.ts';
 
 const route = useRoute('/person/[itemId]');
 
-const activeTab = shallowRef(4);
+const activeTab = shallowRef(2);
 
 const [
   { data: item },
   { data: relatedItems },
   { data: movies },
-  { data: series },
-  { data: books },
-  { data: photos }
+  { data: series }
 ] = await Promise.all([
   useBaseItem(getUserLibraryApi, 'getItem')(() => ({
     itemId: route.params.itemId
@@ -214,20 +190,6 @@ const [
     sortOrder: [SortOrder.Descending],
     recursive: true,
     includeItemTypes: [BaseItemKind.Series]
-  })),
-  useBaseItem(getItemsApi, 'getItems')(() => ({
-    personIds: [route.params.itemId],
-    sortBy,
-    sortOrder: [SortOrder.Descending],
-    recursive: true,
-    includeItemTypes: [BaseItemKind.Book]
-  })),
-  useBaseItem(getItemsApi, 'getItems')(() => ({
-    personIds: [route.params.itemId],
-    sortBy,
-    sortOrder: [SortOrder.Descending],
-    recursive: true,
-    includeItemTypes: [BaseItemKind.Photo]
   }))
 ]);
 
@@ -257,11 +219,7 @@ if (movies.value.length) {
   activeTab.value = 0;
 } else if (series.value.length) {
   activeTab.value = 1;
-} else if (books.value.length) {
-  activeTab.value = 2;
-} else if (photos.value.length) {
-  activeTab.value = 3;
 } else {
-  activeTab.value = 4;
+  activeTab.value = 2;
 }
 </script>

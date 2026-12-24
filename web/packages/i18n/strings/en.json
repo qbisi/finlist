@@ -429,6 +429,7 @@
   "unknownTitle": "Unknown title",
   "unliked": "Unliked",
   "unplayed": "Unplayed",
+  "unsupportedDirectPlayFormat": "This browser cannot direct-play this media format or codec. Try Chrome/Edge or Findroid, or copy the stream URL for an external player.",
   "userImage": "User image",
   "userName": "Username",
   "userSettingsDescription": "Manage users and their permissions",

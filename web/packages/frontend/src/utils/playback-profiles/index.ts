@@ -28,11 +28,11 @@
 import type { DeviceProfile } from '@jellyfin/sdk/lib/generated-client';
 import { getCodecProfiles } from './helpers/codec-profiles.ts';
 import { getDirectPlayProfiles } from './directplay-profile.ts';
-import { getTranscodingProfiles } from './transcoding-profile.ts';
 import { getSubtitleProfiles } from './subtitle-profile.ts';
 
 /**
- * Creates a device profile containing supported codecs for the active Cast device.
+ * Creates a device profile containing supported codecs for the active client.
+ * finlist uses Pure Direct Play with no backend transcoding fallback.
  *
  * @param videoTestElement - Dummy video element for compatibility tests
  */
@@ -41,9 +41,8 @@ function getDeviceProfile(videoTestElement: HTMLVideoElement): DeviceProfile {
   return {
     MaxStreamingBitrate: 120_000_000,
     MaxStaticBitrate: 0,
-    MusicStreamingTranscodingBitrate: Math.min(120_000_000, 192_000),
     DirectPlayProfiles: getDirectPlayProfiles(videoTestElement),
-    TranscodingProfiles: getTranscodingProfiles(videoTestElement),
+    TranscodingProfiles: [],
     ContainerProfiles: [],
     CodecProfiles: getCodecProfiles(videoTestElement),
     SubtitleProfiles: getSubtitleProfiles()

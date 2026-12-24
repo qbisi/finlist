@@ -69,10 +69,8 @@
 import {
   BaseItemKind, SortOrder
 } from '@jellyfin/sdk/lib/generated-client';
-import { getArtistsApi } from '@jellyfin/sdk/lib/utils/api/artists-api';
 import { getGenresApi } from '@jellyfin/sdk/lib/utils/api/genres-api';
 import { getItemsApi } from '@jellyfin/sdk/lib/utils/api/items-api';
-import { getMusicGenresApi } from '@jellyfin/sdk/lib/utils/api/music-genres-api';
 import { getPersonsApi } from '@jellyfin/sdk/lib/utils/api/persons-api';
 import { getStudiosApi } from '@jellyfin/sdk/lib/utils/api/studios-api';
 import { computed, onBeforeMount, ref, shallowRef } from 'vue';
@@ -90,8 +88,6 @@ const initialId = route.params.itemId;
 const COLLECTION_TYPES_MAPPINGS: Record<string, BaseItemKind> = {
   tvshows: BaseItemKind.Series,
   movies: BaseItemKind.Movie,
-  books: BaseItemKind.Book,
-  music: BaseItemKind.MusicAlbum,
   boxsets: BaseItemKind.BoxSet
 };
 
@@ -146,7 +142,6 @@ const hasFilters = computed(() =>
 const hasViewTypes = computed(
   () =>
     library.value.CollectionType === 'movies'
-    || library.value.CollectionType === 'music'
     || library.value.CollectionType === 'tvshows'
 );
 const isSortable = computed(
@@ -157,10 +152,8 @@ const isSortable = computed(
      * Reusing this as "isFilterable" too, since these seem to go hand in hand for now.
      */
     && ![
-      'MusicArtist',
       'Person',
       'Genre',
-      'MusicGenre',
       'Studio'
     ].includes(viewType.value)
 );
@@ -177,17 +170,11 @@ const recursive = computed(() =>
 const parentId = computed(() => library.value.Id);
 const methods = computed(() => {
   switch (viewType.value) {
-    case 'MusicArtist': {
-      return [getArtistsApi, 'getArtists'] as const;
-    }
     case 'Person': {
       return [getPersonsApi, 'getPersons'] as const;
     }
     case 'Genre': {
       return [getGenresApi, 'getGenres'] as const;
-    }
-    case 'MusicGenre': {
-      return [getMusicGenresApi, 'getMusicGenres'] as const;
     }
     case 'Studio': {
       return [getStudiosApi, 'getStudios'] as const;

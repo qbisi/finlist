@@ -22,12 +22,21 @@ type TagMap = Record<string, string>;
 /**
  * Parse time string used in subtitle files to seconds
  */
-function parseTime(timeString: `${string}:${string}:${string}`) {
-  const [hours, minutes, seconds] = timeString.split(':').map((element) => {
-    return Number.parseFloat(element);
-  });
+function parseTime(timeString: string): number {
+  const cleaned = timeString.trim().split(/\s+/, 1)[0] ?? '';
+  const parts = cleaned
+    .split(':')
+    .map(element => Number(element.replace(',', '.')));
 
-  return hours! * 3600 + minutes! * 60 + seconds!;
+  if (parts.length === 3) {
+    return (parts[0] ?? 0) * 3600 + (parts[1] ?? 0) * 60 + (parts[2] ?? 0);
+  }
+
+  if (parts.length === 2) {
+    return (parts[0] ?? 0) * 60 + (parts[1] ?? 0);
+  }
+
+  return 0;
 }
 
 /**
@@ -42,7 +51,7 @@ function replaceTags(input: string, tagMap: TagMap) {
     const regex = new RegExp(escapedHtmlTag, 'gi');
 
     formattedText = formattedText.replace(regex, (_, p1: string) => {
-      return tagMap[htmlTag].replace('$1', p1.trim());
+      return tagMap[htmlTag]?.replace('$1', p1.trim()) ?? p1;
     });
   }
 
@@ -57,7 +66,7 @@ function replaceTags(input: string, tagMap: TagMap) {
  */
 export async function parseVttFile(src: string) {
   try {
-    const file = await axios.get<string>(src);
+    const file = await axios.get<string>(src, { responseType: 'text' });
     const vttText: string = file.data;
 
     if (!vttText) {
@@ -65,19 +74,23 @@ export async function parseVttFile(src: string) {
     }
 
     const dialogue: Dialogue[] = [];
-    const vttLines = vttText.split('\n');
+    const vttLines = vttText.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
 
     let i = 0;
 
     while (i < vttLines.length) {
-      if (vttLines[i].includes('-->')) {
-        const [start, end] = vttLines[i].split(' --> ');
+      if (vttLines[i]!.includes('-->')) {
+        const [start = '', end = ''] = vttLines[i]!.split('-->');
         let text = '';
 
         i++;
 
-        while (i < vttLines.length && !vttLines[i].includes('-->')) {
-          text += vttLines[i] + '\n';
+        while (
+          i < vttLines.length
+          && vttLines[i]!.trim() !== ''
+          && !vttLines[i]!.includes('-->')
+        ) {
+          text += `${vttLines[i]}\n`;
           i++;
         }
 

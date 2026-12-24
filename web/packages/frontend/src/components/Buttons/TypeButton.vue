@@ -47,13 +47,6 @@ const items = computed<{ title: string; value: BaseItemKind }[]>(() => {
         { title: t('studios'), value: 'Studio' }
       ];
     }
-    case 'music': {
-      return [
-        { title: t('albums'), value: 'MusicAlbum' },
-        { title: t('artists'), value: 'MusicArtist' },
-        { title: t('genres'), value: 'MusicGenre' }
-      ];
-    }
     case 'tvshows': {
       return [
         { title: t('series'), value: 'Series' },
