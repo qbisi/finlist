@@ -3,7 +3,7 @@
 Lightweight, single-binary personal cloud-drive media server written in Go (Jellyfin 10.11 compatible API), paired with a customized `jellyfin-vue` web client.
 
 - **Scope**: Movies & TV Shows only; container support is strictly `.mp4`, `.m4v`, `.mkv`, and `.webm`.
-- **Pure Direct Play**: Zero backend video/audio transcoding — OneDrive uses 302 direct links (or optional proxy / `custom_host`), Google Drive uses transparent HTTP Range proxying, and external `.srt` subtitles are converted to WebVTT on the fly.
+- **Pure Direct Play**: Zero backend video/audio transcoding — OneDrive and Tianyi Cloud Drive (`189pc`) use 302 direct links (or optional `proxy: true` / OneDrive `custom_host`), Google Drive uses transparent HTTP Range proxying, and external `.srt` subtitles are converted to WebVTT on the fly.
 - **Read-only cloud storage**: `finlist` never writes, modifies, or deletes files on your cloud drives. All metadata, rotated OAuth tokens, and cached/resized images stay in local SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`) and `cache_dir`.
 - **Manual scanning only**: No background scan timers. Scans are triggered explicitly via CLI or admin API with strict per-library concurrency and per-mount QPS limits.
 
@@ -57,7 +57,7 @@ curl -X POST http://127.0.0.1:8096/api/finlist/scan \
 | Command | Description |
 | :--- | :--- |
 | `finlist serve -config <path> [--log-http-compat] [--web-dir <path>] [--listen <addr>]` | Starts the Jellyfin 10.11 HTTP/WebSocket server and optional same-origin SPA. Boots cleanly even if OAuth mounts are not yet authorized. `--listen` accepts TCP (`127.0.0.1:8096`) or Unix sockets (`unix:///run/finlist/finlist.sock` or `/path/to/finlist.sock`). `--log-http-compat` logs 4xx/5xx and unmatched routes with redacted credentials for Findroid debugging. |
-| `finlist auth [--server <url-or-sock>] [-config <path>] [--mount <name>] [--user <name>] [--token <tok>] [--headless]` | Interactive `rclone config`-style OAuth wizard. Connects to the running `finlist.service` over HTTP/HTTPS or Unix domain socket, lets you pick an OAuth mount, runs OneDrive Device Code Flow or Google Drive OAuth (local browser callback or `--headless` paste-URL mode), persists tokens in SQLite via `finlist.service`, and hot-activates the mount without restart. |
+| `finlist auth [--server <url-or-sock>] [-config <path>] [--mount <name>] [--user <name>] [--token <tok>] [--headless]` | Interactive `rclone config`-style OAuth wizard. Connects to the running `finlist.service` over HTTP/HTTPS or Unix domain socket, lets you pick an OAuth mount (`onedrive`, `gdrive`, or `189pc`), runs OneDrive Device Code Flow, Google Drive OAuth (local browser callback or `--headless` paste-URL mode), or Tianyi Cloud Drive (`189pc`) QR Code login / paste-token fallback, persists tokens in SQLite via `finlist.service`, and hot-activates the mount without restart. |
 | `finlist scan -config <path> [-library <name-or-id>]` | Runs a one-shot manual incremental library scan (all libraries, or a single library by name or ID) and prints a structured summary (`ScannedFiles`, `Added`, `Updated`, `Skipped`, `Deleted`, `Errors`). |
 | `finlist version` | Prints build version, git commit, and build date. |
 
@@ -75,7 +75,7 @@ curl -X POST http://127.0.0.1:8096/api/finlist/scan \
 
 `finlist` separates **static app credentials** from **rotating OAuth tokens**:
 
-- Put only static `client_id` / `client_secret` in `config.yaml` (via `${ENV_VAR}` / `sops-nix` / systemd `EnvironmentFile`) — **no `refresh_token` is needed in `config.yaml`**.
+- Put only static `client_id` / `client_secret` in `config.yaml` (via `${ENV_VAR}` / `sops-nix` / systemd `EnvironmentFile`) — **no `refresh_token` is needed in `config.yaml`** (and `189pc` mounts require no static app credentials at all).
 - Start `finlist serve` first (it boots cleanly with unauthorized mounts).
 - Run `finlist auth` interactively to authorize mounts; `finlist.service` handles token exchange (keeping `client_secret` server-side), persists tokens exclusively in its own SQLite database (`oauth_tokens` table, avoiding `/var/lib/finlist` permission issues and `sops-nix` rotating-token drift), and activates the mount immediately without restart.
 
@@ -88,16 +88,17 @@ finlist auth --server https://finlist.yourdomain.com
 ```
 
 1. Enter your admin username and password (the CLI automatically logs out its temporary session on exit).
-2. Pick a mount from the interactive numbered menu (`[needs auth]` / `[authorized]`).
+2. Pick a mount from the interactive numbered menu (`[needs auth]` / `[authorized]`, including `189pc/personal` and `189pc/family`).
 3. **OneDrive**: follow the Microsoft Device Code Flow prompt in your browser.
 4. **Google Drive**: press Enter to accept auto-config; your local browser opens natively, redirects to `http://127.0.0.1:53682/callback`, and `finlist auth` forwards the authorization code over HTTPS to your server (where `client_secret` lives).
+5. **Tianyi Cloud Drive (`189pc`)**: choose `[1] QR Code login` (open the printed QR Image URL or scan the link with the Tianyi Cloud mobile app and confirm login) or `[2]` to paste an existing `refresh_token` / `access_token`.
 
 ### Workflow B: Directly on a Headless NixOS VPS via Unix Socket
 
 SSH into your NixOS server and talk directly to the running service's Unix domain socket (or pass `-config /etc/finlist/config.yaml` to auto-read `server.listen` and `auth.username`):
 
 ```bash
-# Interactive menu over Unix domain socket (OneDrive Device Code Flow works natively on headless servers)
+# Interactive menu over Unix domain socket (OneDrive Device Code Flow and 189pc QR Code login work natively on headless servers)
 finlist auth --server unix:///run/finlist/finlist.sock
 
 # Google Drive on a headless VPS without a local browser (paste-URL mode)
@@ -121,6 +122,12 @@ In `--headless` mode for Google Drive, `finlist auth` prints the Google authoriz
 2. **Important — Publish your OAuth consent screen**: In Google Cloud Console → *APIs & Services → OAuth consent screen*, switch **Publishing status** from *Testing* to **In production** (*Publish App*). Apps left in *Testing* mode automatically expire refresh tokens after 7 days. (For personal self-use you do not need Google verification—simply click through the "Unverified app" warning once during authorization.)
 3. **No runtime `redirect_uri` is sent** during token refresh.
 
+#### Tianyi Cloud Drive (`189pc`)
+
+1. Supports both **Personal Cloud** (`cloud_type: "personal"`, default `root_folder_id: "-11"`) and **Family Cloud** (`cloud_type: "family"`, optional `family_id` auto-resolved at runtime if omitted).
+2. **Zero static secrets**: Do not put `refresh_token` in `config.yaml`. Run `finlist auth` and select `[1] QR Code login` to scan and confirm with the Tianyi Cloud mobile app (works on both Mac/desktop and headless VPS, with no captcha or OCR), or choose `[2]` to paste an existing `refresh_token` / `access_token`.
+3. **Streaming & link TTL**: Uses 302 direct CDN links by default (set `proxy: true` to proxy Range streams through `finlist`) with a default `link_ttl: "10m"` since Tianyi CDN links expire quickly. Rotated tokens are persisted atomically in SQLite by `finlist.service`.
+
 ---
 
 ## NixOS & Nginx Deployment
@@ -139,7 +146,7 @@ In `--headless` mode for Google Drive, `finlist auth` prints the Google authoriz
 - `cmd/finlist/` — Go CLI & server entrypoint (`serve`, `scan`, `auth`, `version`) and end-to-end integration tests
 - `internal/config/` — YAML config loader with `${ENV_VAR}` expansion, defaults, and validation
 - `internal/db/` — Pure-Go SQLite (`modernc.org/sqlite`, WAL) schema, deterministic 32-hex IDs, queries, and OAuth token persistence
-- `internal/vfs/` — Read-only storage drivers (`onedrive`, `gdrive`, `alias`, `local`), VFS routing, singleflight TTL caching, QPS rate limiting, Range proxy, and OAuth CLI helpers
+- `internal/vfs/` — Read-only storage drivers (`onedrive`, `gdrive`, `189pc`, `alias`, `local`), VFS routing, singleflight TTL caching, QPS rate limiting, Range proxy, and OAuth/QR CLI helpers
 - `internal/probe/` — Minimal HTTP Range sparse MP4/MKV container planner (`mediastub`-style) + `ffprobe` extraction
 - `internal/metadata/` — Filename/episode/sidecar parser, Kodi/Jellyfin `.nfo` parser, NFO-first merger, TMDB v3 client, and local resizing image cache
 - `internal/scanner/` — Concurrency-bounded, manual-only incremental library scanner

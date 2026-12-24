@@ -44,6 +44,7 @@ type finlistMountStatus struct {
 	ClientID     string `json:"ClientID,omitempty"`
 	Region       string `json:"Region,omitempty"`
 	IsSharePoint bool   `json:"IsSharePoint,omitempty"`
+	CloudType    string `json:"CloudType,omitempty"`
 }
 
 type finlistMountsResponse struct {
@@ -77,6 +78,11 @@ type authConfigHints struct {
 type authHooks struct {
 	oneDriveOAuthBaseURL string
 	oneDriveHTTPClient   *http.Client
+	cloud189AuthBaseURL  string
+	cloud189APIBaseURL   string
+	cloud189WebBaseURL   string
+	cloud189HTTPClient   *http.Client
+	cloud189PollInterval time.Duration
 	callbackPort         int // 0 = default (53682 with ephemeral fallback), <0 = ephemeral port 0
 	disableBrowserOpen   bool
 	onGDriveAuthURL      func(authURL string)
@@ -87,6 +93,13 @@ func runAuth(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 }
 
 func runAuthWithHooks(args []string, stdin io.Reader, stdout, stderr io.Writer, hooks authHooks) error {
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+
 	fs := flag.NewFlagSet("auth", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -100,9 +113,10 @@ func runAuthWithHooks(args []string, stdin io.Reader, stdout, stderr io.Writer, 
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `Usage: finlist auth [flags]
 
-Interactively authorize OneDrive or Google Drive mounts on a running finlist
-server (rclone config style). Tokens are pushed directly to the running service,
-persisted in SQLite by finlist.service, and activated immediately without restart.
+Interactively authorize OneDrive, Google Drive, or Tianyi Cloud Drive (189pc)
+mounts on a running finlist server (rclone config style). Tokens are pushed
+directly to the running service, persisted in SQLite by finlist.service, and
+activated immediately without restart.
 
 Examples:
   # Local Mac / desktop authorizing a remote NixOS server over HTTPS:
@@ -216,12 +230,12 @@ Flags:
 	oauthMounts := make([]finlistMountStatus, 0, len(mounts))
 	for _, m := range mounts {
 		t := strings.ToLower(strings.TrimSpace(m.Type))
-		if t == "onedrive" || t == "gdrive" {
+		if t == "onedrive" || t == "gdrive" || t == "189pc" {
 			oauthMounts = append(oauthMounts, m)
 		}
 	}
 	if len(oauthMounts) == 0 {
-		return errors.New("no OAuth mounts (onedrive or gdrive) are configured on this server")
+		return errors.New("no OAuth mounts (onedrive, gdrive, or 189pc) are configured on this server")
 	}
 
 	selected, cancelled, err := selectOAuthMount(oauthMounts, targetMount, reader, stdout)
@@ -233,21 +247,29 @@ Flags:
 		return nil
 	}
 
-	if strings.TrimSpace(selected.ClientID) == "" {
+	selectedType := strings.ToLower(strings.TrimSpace(selected.Type))
+	if (selectedType == "onedrive" || selectedType == "gdrive") && strings.TrimSpace(selected.ClientID) == "" {
 		return fmt.Errorf("mount %q (%s) has no client_id configured (service-account mounts do not require interactive auth)", selected.Name, selected.Type)
 	}
 
 	var updated finlistMountStatus
-	switch strings.ToLower(strings.TrimSpace(selected.Type)) {
+	var authCancelled bool
+	switch selectedType {
 	case "onedrive":
 		updated, err = authorizeOneDriveMount(ctx, apiClient, selected, stdout, hooks)
 	case "gdrive":
 		updated, err = authorizeGDriveMount(ctx, apiClient, selected, headless, reader, stdout, hooks)
+	case "189pc":
+		updated, authCancelled, err = authorize189PCMount(ctx, apiClient, selected, stdin, reader, stdout, stderr, hooks)
 	default:
 		return fmt.Errorf("mount %q has unsupported OAuth type %q", selected.Name, selected.Type)
 	}
 	if err != nil {
 		return err
+	}
+	if authCancelled {
+		fmt.Fprintln(stdout, "Cancelled.")
+		return nil
 	}
 
 	mountPath := updated.MountPath
@@ -305,8 +327,10 @@ func selectOAuthMount(oauthMounts []finlistMountStatus, targetMount string, read
 		kind := m.Type
 		if m.IsSharePoint {
 			kind = "onedrive/sharepoint"
+		} else if strings.EqualFold(m.Type, "189pc") && strings.TrimSpace(m.CloudType) != "" {
+			kind = "189pc/" + strings.TrimSpace(m.CloudType)
 		}
-		fmt.Fprintf(out, "  %d) %-20s %-20s %-12s %s\n", i+1, m.Name, "("+kind+")", m.MountPath, status)
+		fmt.Fprintf(out, "  %d) %-20s %-22s %-12s %s\n", i+1, m.Name, "("+kind+")", m.MountPath, status)
 	}
 	fmt.Fprintln(out)
 
@@ -459,6 +483,106 @@ func authorizeGDriveMount(ctx context.Context, client *finlistAPIClient, mount f
 		Code:        code,
 		RedirectURI: redirectURI,
 	})
+}
+
+func authorize189PCMount(
+	ctx context.Context,
+	client *finlistAPIClient,
+	mount finlistMountStatus,
+	stdin io.Reader,
+	reader *bufio.Reader,
+	out io.Writer,
+	errOut io.Writer,
+	hooks authHooks,
+) (finlistMountStatus, bool, error) {
+	cloudType := strings.TrimSpace(mount.CloudType)
+	if cloudType == "" {
+		cloudType = "personal"
+	}
+
+	fmt.Fprintf(out, "\nAuthorizing Tianyi Cloud Drive (189pc) mount %q (cloud_type=%s)...\n\n", mount.Name, cloudType)
+	fmt.Fprintln(out, "Choose login method:")
+	fmt.Fprintln(out, "  [1] QR Code login (scan with Tianyi Cloud mobile app — works on both Mac and headless VPS)")
+	fmt.Fprintln(out, "  [2] Paste existing refresh_token / access_token")
+	fmt.Fprintln(out)
+
+	var method string
+	for {
+		fmt.Fprint(out, "Select login method [1-2] (default 1, or q to quit): ")
+		choice, err := readTrimmedLine(reader)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return finlistMountStatus{}, true, nil
+			}
+			return finlistMountStatus{}, false, fmt.Errorf("read 189pc login method: %w", err)
+		}
+		switch strings.ToLower(choice) {
+		case "", "1", "qr":
+			method = "qr"
+		case "2", "paste", "token":
+			method = "paste"
+		case "q", "quit":
+			return finlistMountStatus{}, true, nil
+		default:
+			fmt.Fprintf(out, "Invalid selection %q. Enter 1, 2, or 'q' to quit.\n", choice)
+			continue
+		}
+		break
+	}
+
+	var req finlistMountTokenRequest
+	switch method {
+	case "qr":
+		fmt.Fprintln(out)
+		res, err := vfs.Auth189QRCode(ctx, vfs.Cloud189AuthOptions{
+			AuthBaseURL:  hooks.cloud189AuthBaseURL,
+			APIBaseURL:   hooks.cloud189APIBaseURL,
+			WebBaseURL:   hooks.cloud189WebBaseURL,
+			HTTPClient:   hooks.cloud189HTTPClient,
+			PollInterval: hooks.cloud189PollInterval,
+			Out:          errOut,
+		})
+		if err != nil {
+			return finlistMountStatus{}, false, fmt.Errorf("189pc qr code auth: %w", err)
+		}
+		if strings.TrimSpace(res.RefreshToken) == "" && strings.TrimSpace(res.AccessToken) == "" {
+			return finlistMountStatus{}, false, errors.New("189pc qr code auth succeeded without refresh_token or access_token")
+		}
+		req.RefreshToken = strings.TrimSpace(res.RefreshToken)
+		req.AccessToken = strings.TrimSpace(res.AccessToken)
+		if !res.ExpiresAt.IsZero() {
+			req.ExpiresAt = res.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+
+	case "paste":
+		fmt.Fprintln(out)
+		fmt.Fprint(out, "Enter 189pc refresh_token (press Enter to skip if providing access_token): ")
+		rt, err := readPasswordPrompt(stdin, reader, out)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return finlistMountStatus{}, false, fmt.Errorf("read 189pc refresh_token: %w", err)
+		}
+		rt = strings.TrimSpace(rt)
+
+		fmt.Fprint(out, "Enter 189pc access_token (optional if refresh_token was provided): ")
+		at, err := readPasswordPrompt(stdin, reader, out)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return finlistMountStatus{}, false, fmt.Errorf("read 189pc access_token: %w", err)
+		}
+		at = strings.TrimSpace(at)
+
+		if rt == "" && at == "" {
+			return finlistMountStatus{}, false, errors.New("at least one of refresh_token or access_token is required")
+		}
+		req.RefreshToken = rt
+		req.AccessToken = at
+	}
+
+	fmt.Fprintf(out, "\nPushing token to finlist server for mount %q...\n", mount.Name)
+	updated, err := client.pushMountToken(ctx, mount.Name, req)
+	if err != nil {
+		return finlistMountStatus{}, false, err
+	}
+	return updated, false, nil
 }
 
 type finlistAPIClient struct {

@@ -117,7 +117,39 @@ mounts:
     link_ttl: "45m"
     qps: 4
 
-  # 3. Alias (Virtual union / failover mount across multiple drives)
+  # 3. Tianyi Cloud Drive (189pc) — personal & family cloud, 302 Direct Play by default
+  # No client_id, client_secret, or refresh_token is needed in static config.
+  # Authorize interactively against the running server via QR Code login (or paste token):
+  #   finlist auth --server https://finlist.yourdomain.com
+  #   finlist auth --server unix:///run/finlist/finlist.sock
+  - name: "189pc-personal"
+    mount_path: "/189"
+    type: "189pc"
+    cloud_type: "personal" # personal (default) | family
+    # Default personal root folder ID is "-11" (or specify a subfolder ID).
+    root_folder_id: "-11"
+    # Set proxy: true to stream through finlist instead of returning 302 CDN redirects.
+    proxy: false
+    cache_ttl: "5m"
+    # Tianyi CDN download URLs expire quickly; default link_ttl is 10m.
+    link_ttl: "10m"
+    qps: 4
+
+  # Optional Tianyi Cloud Drive (189pc) Family Cloud example:
+  # - name: "189pc-family"
+  #   mount_path: "/189-family"
+  #   type: "189pc"
+  #   cloud_type: "family"
+  #   # Optional: leave empty to auto-resolve your default family cloud ID at runtime.
+  #   family_id: ""
+  #   # Optional subfolder ID inside the family cloud (leave empty for family root).
+  #   root_folder_id: ""
+  #   proxy: false
+  #   cache_ttl: "5m"
+  #   link_ttl: "10m"
+  #   qps: 4
+
+  # 4. Alias (Virtual union / failover mount across multiple drives)
   # Targets support "/real/path" or "displayName:/real/path".
   # Policy: "first" (ordered failover, first source wins on duplicate names) or "random".
   - name: "alias-movies"
@@ -127,6 +159,7 @@ mounts:
     targets:
       - "/od/Movies"
       - "/gd/Movies"
+      # - "/189/Movies"
 
   - name: "alias-tv"
     mount_path: "/tv"
@@ -135,8 +168,9 @@ mounts:
     targets:
       - "/od/TV"
       - "/gd/TV"
+      # - "/189/TV"
 
-  # 4. Local directory mount (strictly read-only; intended for local dev/testing)
+  # 5. Local directory mount (strictly read-only; intended for local dev/testing)
   # - name: "local-dev"
   #   mount_path: "/local"
   #   type: "local"

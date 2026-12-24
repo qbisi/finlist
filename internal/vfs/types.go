@@ -44,6 +44,7 @@ type MountStatus struct {
 	ClientID     string `json:"ClientID,omitempty"`
 	Region       string `json:"Region,omitempty"`
 	IsSharePoint bool   `json:"IsSharePoint,omitempty"`
+	CloudType    string `json:"CloudType,omitempty"`
 }
 
 // IsNotFound reports whether err represents a missing VFS object.

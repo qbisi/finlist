@@ -200,8 +200,9 @@ func (s *Server) handleAdminUpdateMountToken(w http.ResponseWriter, r *http.Requ
 
 	code := strings.TrimSpace(req.Code)
 	refreshToken := strings.TrimSpace(req.RefreshToken)
-	if code == "" && refreshToken == "" {
-		writeError(w, http.StatusBadRequest, "Either Code or RefreshToken is required")
+	accessToken := strings.TrimSpace(req.AccessToken)
+	if code == "" && refreshToken == "" && accessToken == "" {
+		writeError(w, http.StatusBadRequest, "Either Code, RefreshToken, or AccessToken is required")
 		return
 	}
 
@@ -234,7 +235,7 @@ func (s *Server) handleAdminUpdateMountToken(w http.ResponseWriter, r *http.Requ
 			r.Context(),
 			name,
 			refreshToken,
-			strings.TrimSpace(req.AccessToken),
+			accessToken,
 			expiresAt,
 		); err != nil {
 			writeMountTokenError(w, err, false)

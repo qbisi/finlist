@@ -49,6 +49,13 @@ func WithGDriveOptions(opts ...GDriveOption) Option {
 	}
 }
 
+// WithCloud189Options appends extra options passed when constructing Tianyi Cloud Drive (189Cloud) drivers.
+func WithCloud189Options(opts ...Cloud189Option) Option {
+	return func(v *VFS) {
+		v.c189Opts = append(v.c189Opts, opts...)
+	}
+}
+
 type dirCacheEntry struct {
 	objs      []Obj
 	expiresAt time.Time
@@ -82,9 +89,12 @@ func newMountEntry(cfg config.MountConfig, drv Driver) *mountEntry {
 	}
 	linkTTL := cfg.LinkTTL
 	if linkTTL <= 0 {
-		if cfg.Type == "gdrive" {
+		switch cfg.Type {
+		case "gdrive":
 			linkTTL = defaultGDriveLinkTTL
-		} else {
+		case "189pc":
+			linkTTL = defaultCloud189LinkTTL
+		default:
 			linkTTL = defaultLinkTTL
 		}
 	}
@@ -120,11 +130,12 @@ func (m *mountEntry) waitRate(ctx context.Context) error {
 // VFS provides unified read-only path routing, virtual directories, singleflight caching,
 // and per-mount QPS rate limiting over all configured storage drivers.
 type VFS struct {
-	mu     sync.RWMutex
-	mounts []*mountEntry // sorted by descending len(mountPath)
-	now    func() time.Time
-	odOpts []OneDriveOption
-	gdOpts []GDriveOption
+	mu       sync.RWMutex
+	mounts   []*mountEntry // sorted by descending len(mountPath)
+	now      func() time.Time
+	odOpts   []OneDriveOption
+	gdOpts   []GDriveOption
+	c189Opts []Cloud189Option
 }
 
 // NewEmpty creates a VFS with no pre-registered mounts (mounts may be added via Mount).
@@ -173,6 +184,8 @@ func New(mounts []config.MountConfig, store TokenStore, opts ...Option) (*VFS, e
 		case "gdrive":
 			cfg.Proxy = true
 			drv, err = NewGDriveDriver(cfg, store, v.gdOpts...)
+		case "189pc":
+			drv, err = NewCloud189Driver(cfg, store, v.c189Opts...)
 		default:
 			return nil, fmt.Errorf("vfs: unsupported mount type %q for mount %q", cfg.Type, cfg.Name)
 		}

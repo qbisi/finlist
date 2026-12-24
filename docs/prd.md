@@ -12,7 +12,7 @@
 | **容器格式** | 仅索引与播放 **`mp4` / `m4v` / `mkv` / `webm`**；其余视频容器直接忽略。 |
 | **播放策略** | **纯 Direct Play，永不依赖后端视频/音频转码**；Web 端不支持的格式/编码直接报错提示，不做 FFmpeg 实时转码。 |
 | **字幕策略** | Findroid 原生支持内封 + 外挂字幕；**Web 端仅加载外挂字幕**（`.srt` / `.vtt` / `.ass` / `.ssa`），不做 MKV 内封字幕抽取。 |
-| **网盘策略** | **严格只读**（永不向网盘写入、修改或删除文件）；初始内置 **`onedrive`、`gdrive`、`alias`**（加开发测试用 `local`）。 |
+| **网盘策略** | **严格只读**（永不向网盘写入、修改或删除文件）；内置 **`onedrive`、`gdrive`、`189pc`（天翼云盘个人/家庭云）、`alias`**（加开发测试用 `local`）。 |
 | **元数据策略** | 以 **TMDB v3** 为主，**尊重网盘已有 `.nfo` 与本地海报**；所有结构化数据与图片缓存仅存本地（SQLite + 缓存目录）。 |
 | **运行环境** | 个人自用，目标部署环境为低配 **`x86_64-linux` NixOS + Nginx**，服务端依赖仅需系统 `ffprobe`。 |
 
@@ -37,7 +37,7 @@ flowchart TD
         Scanner["限速增量扫库 + mediastub/core 稀疏探测 + ffprobe"]
         Scraper["NFO 解析器 + TMDB v3 刮削 + 图片缩放/WebP 缓存"]
         VFS["统一 VFS 层 (挂载路由 + singleflight 目录/直链 TTL 缓存)"]
-        Drivers["驱动层: onedrive / gdrive / alias / local"]
+        Drivers["驱动层: onedrive / gdrive / 189pc / alias / local"]
         Store[("SQLite (WAL) + 本地图片缓存")]
     end
 
@@ -53,6 +53,7 @@ flowchart TD
 
     Drivers -->|"302 直链 / Graph API"| OD["OneDrive / SharePoint"]
     Drivers -->|"Bearer 代理 / Drive v3"| GD["Google Drive"]
+    Drivers -->|"302 直链 / HMAC-SHA1 PC API"| C189["天翼云盘 (189pc 个人/家庭云)"]
     Scraper -.->|"仅刮削期"| TMDB["TMDB API v3"]
 ```
 
@@ -78,21 +79,27 @@ flowchart TD
    - **OAuth 认证**：静态配置仅需 `client_id` / `client_secret`（同时可选支持 Service Account JSON）；`refresh_token` 可选（推荐通过 `finlist auth` 交互式授权由服务端使用自身 `client_secret` 完成 code 换取并热加载）。刷新请求不传 `redirect_uri`。
    - **修复 OpenList 隐患**：刷新加互斥锁、限制 401 重试次数（最多 1 次）、显式设置 45 分钟 Link TTL、对 403/429 限流实现指数退避与 `Retry-After` 支持。
    - **播放策略**：强制 `MustProxy: true`，由 `finlist` 透传 `Authorization: Bearer` 并完整转发 HTTP `Range` / `206 Partial Content`。
-3. **`alias`（虚拟聚合/容灾驱动）**：
+3. **`189pc`（天翼云盘 PC API，个人云 / 家庭云）**：
+   - 严格只读（仅 `List` / `Get` / `Link`），支持个人云（`cloud_type: "personal"`，默认 `root_folder_id: "-11"`）与家庭云（`cloud_type: "family"`，`family_id` 留空时自动解析默认家庭空间）。
+   - **动态认证（Mode 1）**：静态配置无需 `client_id`、`client_secret` 或 `refresh_token`，未授权挂载不阻塞服务启动（访问返回 `ErrNotAuthenticated`）；通过 `finlist auth` 交互式**扫码登录**（天翼云盘 App 扫码确认，零验证码破解、零 OCR）或粘贴已有 `refresh_token` / `access_token` 推送至服务端持久化到 SQLite 并即时热加载。
+   - **协议与刷新**：按天翼云盘 PC 协议使用 HMAC-SHA1 请求签名；会话与 Token 刷新加并发互斥锁，遇 `InvalidSessionKey` / `InvalidAccessToken` / 401 最多自动重试 1 次，并原子持久化轮换后的 `refresh_token`。
+   - **播放策略**：默认 **302 直链**（通过单跳无自动重定向客户端解析最终 CDN 下载地址，默认 `link_ttl: 10m`），同时支持按需设置 `proxy: true` 走服务端透明 Range 代理。
+4. **`alias`（虚拟聚合/容灾驱动）**：
    - 支持单路径映射与同名多源合并（union），`List` 按文件名首源优先去重，`Link` 支持 `first`（顺序容灾）与 `random`（随机负载）策略。
-4. **`local`（开发测试专用）**：
+5. **`local`（开发测试专用）**：
    - 仅限本地目录只读，供 L2/L3 自动化测试和浏览器冒烟使用。
 
 #### VFS 公共能力
 - 最长前缀挂载路由；
-- 两级缓存：目录缓存（默认 5m TTL，可按挂载配置）+ 直链缓存（遵循驱动 `ExpiresAt`，默认 ≤35m），均用 `singleflight` 合并并发穿透；
+- 两级缓存：目录缓存（默认 5m TTL，可按挂载配置）+ 直链缓存（遵循驱动 `ExpiresAt`，默认 ≤35m、`189pc` 默认 10m），均用 `singleflight` 合并并发穿透；
 - 限速递归遍历（`rate.Limiter` 控制每挂载 QPS，防止触发网盘风控）。
 
 #### CLI 交互式 OAuth 授权向导（`rclone config` 风格）
 内置 `finlist auth` 交互式向导（直接与运行中的 `finlist.service` 通信，支持 HTTP/HTTPS 与 Unix Domain Socket `unix:///run/finlist/finlist.sock`，避免 `sops-nix` 轮换漂移与 `/var/lib/finlist` 权限问题）：
-- 管理员鉴权后拉取 `GET /api/finlist/mounts` 展示 OAuth 挂载列表与授权状态（绝不泄露 `client_secret` 或任何 token）；
+- 管理员鉴权后拉取 `GET /api/finlist/mounts` 展示 OAuth 挂载列表与授权状态（含 `189pc/personal`、`189pc/family` 提示，绝不泄露 `client_secret` 或任何 token）；
 - **OneDrive**：运行 Microsoft Device Code Flow（无需 `client_secret`），将 token 推送至 `POST /api/finlist/mounts/{name}/token`，由服务端写入 SQLite 并即时生效（免重启）；
-- **Google Drive**：本地 Mac/桌面端支持拉起本地 `http://127.0.0.1:53682/callback` 自动接收回调；无头 NixOS VPS 支持 `--headless` 粘贴回调 URL 模式，仅提交 `code` + `redirect_uri` 给服务端用其自身的 `client_secret` 换取 token 并热加载。
+- **Google Drive**：本地 Mac/桌面端支持拉起本地 `http://127.0.0.1:53682/callback` 自动接收回调；无头 NixOS VPS 支持 `--headless` 粘贴回调 URL 模式，仅提交 `code` + `redirect_uri` 给服务端用其自身的 `client_secret` 换取 token 并热加载；
+- **天翼云盘（`189pc`）**：提供 `[1] QR Code login`（打印二维码链接并轮询扫码确认状态，Mac 与无头 VPS 体验一致，无任何验证码/OCR 逻辑）与 `[2] 粘贴已有 refresh_token / access_token` 回退方案，完成后直接推送至 `POST /api/finlist/mounts/{name}/token` 持久化并免重启热加载。
 
 ---
 
@@ -159,7 +166,7 @@ flowchart TD
   - `Type: "Default"`、`Container: "mp4" | "mkv" | "webm"`、`Protocol: "File"`
 - `GET/HEAD /Videos/{id}/stream.{container}` 分发逻辑：
   - `gdrive` 或配置 `proxy: true` → 服务端透明 Range 代理（透传 `Range` / `If-Range`，返回 `206`、`Accept-Ranges`、`Content-Range`、`Content-Type`）；
-  - `onedrive`（默认）→ `302 Found` 跳转新鲜直链（带 `Referrer-Policy: no-referrer`、`Cache-Control: no-store`）；
+  - `onedrive` / `189pc`（默认）→ `302 Found` 跳转新鲜直链（带 `Referrer-Policy: no-referrer`、`Cache-Control: no-store`）；
 - 外挂字幕 `MediaStream` 统一设置 `IsExternal: true`、`DeliveryMethod: "External"`、`DeliveryUrl: "/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/Stream.{vtt|ass|ssa}"`（相对路径，由 `finlist` 同源提供）。
 
 ---
@@ -167,13 +174,13 @@ flowchart TD
 ### M5. 配置体系与诊断能力（Phase 1 配置文件驱动）
 
 > [!IMPORTANT]
-> **NixOS 只读配置与动态 Token 彻底解耦（Mode 1）**：NixOS 生成的 `config.yaml` 通常位于只读的 `/nix/store`，且静态凭据由 `sops-nix` / systemd `EnvironmentFile` 管理。为避免 `refresh_token` 轮换导致 `sops-nix` 漂移与 `/var/lib/finlist` 文件权限冲突，`config.yaml` 仅保存静态的 `client_id` / `client_secret`（无需写 `refresh_token`），未授权挂载不阻塞 `finlist serve` 启动；交互式执行 `finlist auth` 通过 HTTP/HTTPS 或 Unix Socket 推送 token / auth code，由 `finlist.service` 统一持久化到 SQLite `oauth_tokens` 表并即时热加载。
+> **NixOS 只读配置与动态 Token 彻底解耦（Mode 1）**：NixOS 生成的 `config.yaml` 通常位于只读的 `/nix/store`，且静态凭据由 `sops-nix` / systemd `EnvironmentFile` 管理。为避免 `refresh_token` 轮换导致 `sops-nix` 漂移与 `/var/lib/finlist` 文件权限冲突，`config.yaml` 仅保存静态的 `client_id` / `client_secret`（`189pc` 甚至无需任何静态凭据，均无需写 `refresh_token`），未授权挂载不阻塞 `finlist serve` 启动；交互式执行 `finlist auth` 通过 HTTP/HTTPS 或 Unix Socket 推送 token / auth code，由 `finlist.service` 统一持久化到 SQLite `oauth_tokens` 表并即时热加载。
 
 - `config.yaml` 结构概览：
   - `server`: 监听地址（支持 `unix:///run/finlist/finlist.sock` 或 `127.0.0.1:8096`）、`data_dir`、`cache_dir`、`web_dir`、`log_http_compat`；
   - `auth`: 个人用户名 + 密码哈希（或初始密码环境变量）；
   - `tmdb`: `api_key`（环境变量注入）、`language: zh-CN`、`proxy`（可选）；
-  - `mounts`: `onedrive` / `gdrive` / `alias` / `local` 挂载定义（OAuth 挂载仅需静态 `client_id` / `client_secret`）；
+  - `mounts`: `onedrive` / `gdrive` / `189pc` / `alias` / `local` 挂载定义（`onedrive` / `gdrive` 仅需静态 `client_id` / `client_secret`，`189pc` 仅需 `cloud_type` 等非敏感字段）；
   - `libraries`: 媒体库列表（`name`、`type: movies | tvshows`、`paths: ["/alias-movies"]`、`scan_concurrency: 2`）；**仅支持手动触发扫库，不设后台定时扫库**，单次扫库通过全局互斥锁防重入，并严格限制探测/刮削并发度与每挂载 QPS。
 - 轻量运维 API（`/api/finlist/*`，需管理员 Token）：
   - `GET /api/finlist/mounts`（列出各挂载授权状态，绝不泄露 `client_secret` 或任何 token）、`POST /api/finlist/mounts/{name}/token`（接收直接 token 或由服务端完成 `code` 换取，持久化 SQLite 并热加载挂载）；
@@ -199,7 +206,7 @@ flowchart TD
 | 表名 | 核心字段与用途 |
 | :--- | :--- |
 | `users` / `sessions` | 个人用户信息、AccessToken、DeviceId、ClientName、LastActivity。 |
-| `oauth_tokens` | `mount_name (PK)`, `seed_hash`, `refresh_token`, `access_token`, `expires_at`, `updated_at`（解决 OneDrive 轮换持久化）。 |
+| `oauth_tokens` | `mount_name (PK)`, `seed_hash`, `refresh_token`, `access_token`, `expires_at`, `updated_at`（解决 OneDrive / GDrive / 189pc 轮换持久化）。 |
 | `libraries` | `id (32-hex)`, `name`, `collection_type ('movies'|'tvshows')`, `vfs_paths_json`。 |
 | `items` | `id (32-hex)`, `library_id`, `parent_id`, `series_id`, `season_id`, `type ('Movie'|'Series'|'Season'|'Episode')`, `name`, `original_title`, `sort_name`, `overview`, `year`, `premiere_date`, `season_number`, `episode_number`, `community_rating`, `official_rating`, `tmdb_id`, `imdb_id`, `nfo_hash`, `runtime_ticks`, `date_created`, `updated_at`。 |
 | `media_files` | `item_id (PK)`, `vfs_path (UNIQUE)`, `fingerprint`, `size`, `mod_time`, `etag`, `container`, `bitrate`, `streams_json` (`[]MediaStream`), `chapters_json`。 |
@@ -215,7 +222,7 @@ flowchart TD
 ## 5. 开发、测试与 NixOS（`x86_64` + Nginx）部署闭环
 
 ### 5.1 自动化测试（云端开发沙盒）
-- **L1 单测**：`mediastub/core` 合成媒体 + `ffprobe`；`onedrive`/`gdrive`/`alias` Mock HTTP（含并发刷新锁、401/429、206 Range、302）；NFO 解析 + TMDB Mock。
+- **L1 单测**：`mediastub/core` 合成媒体 + `ffprobe`；`onedrive`/`gdrive`/`189pc`/`alias` Mock HTTP（含并发刷新锁、HMAC-SHA1 签名、QR 扫码登录轮询、401/429、206 Range、302）；NFO 解析 + TMDB Mock。
 - **L2 协议契约测试**：Go `httptest` 完整回放 Findroid + `jellyfin-vue` 认证、浏览、播放、Range、SRT→VTT、进度上报、WebSocket 推送。
 - **L3 浏览器冒烟**：本地 `ffmpeg` 合成极小 `mp4`/`mkv`/`webm` + `.srt`/`.ass` → `local` 驱动 → 内置浏览器实测改造版 `jellyfin-vue`。
 
@@ -236,6 +243,6 @@ flowchart TD
 
 | 阶段 | 核心交付物 | 验收标准（DoD） |
 | :--- | :--- | :--- |
-| **Phase 1：MVP 闭环（Findroid 可播）** | 项目脚手架 + SQLite + `config.yaml` + `onedrive`/`gdrive`/`alias`/`local` 驱动 + `finlist auth` CLI + 嵌入 `mediastub/core` 探测 + NFO 优先 & TMDB 刮削 + Jellyfin 10.11 核心 API + CI 自动编译部署 | **Android Findroid** 成功登录 NixOS 域名、浏览真实 OneDrive/GDrive 电影与剧集海报墙、302/代理直放 `mp4/mkv/webm`、正常拖拽与续播进度同步。 |
-| **Phase 2：Web 端与体验闭环** | `/socket` WebSocket 实时推送、图片缩放/WebP 缓存、`DisplayPreferences`、改造版 `jellyfin-vue`（裁剪 + 去 `crossorigin` + 明确不可播报错 + 字幕渲染）并由 `finlist` 同端口托管 | **Chrome / Edge** 访问域名完成登录、浏览、Direct Play 播放（含 OneDrive 302 与 GDrive 代理）、外挂字幕切换、收藏/已看实时同步。 |
+| **Phase 1：MVP 闭环（Findroid 可播）** | 项目脚手架 + SQLite + `config.yaml` + `onedrive`/`gdrive`/`189pc`/`alias`/`local` 驱动 + `finlist auth` CLI + 嵌入 `mediastub/core` 探测 + NFO 优先 & TMDB 刮削 + Jellyfin 10.11 核心 API + CI 自动编译部署 | **Android Findroid** 成功登录 NixOS 域名、浏览真实 OneDrive/GDrive/天翼云盘（189pc）电影与剧集海报墙、302/代理直放 `mp4/mkv/webm`、正常拖拽与续播进度同步。 |
+| **Phase 2：Web 端与体验闭环** | `/socket` WebSocket 实时推送、图片缩放/WebP 缓存、`DisplayPreferences`、改造版 `jellyfin-vue`（裁剪 + 去 `crossorigin` + 明确不可播报错 + 字幕渲染）并由 `finlist` 同端口托管 | **Chrome / Edge** 访问域名完成登录、浏览、Direct Play 播放（含 OneDrive/189pc 302 与 GDrive 代理）、外挂字幕切换、收藏/已看实时同步。 |
 | **Phase 3：稳定性与进阶完善** | 手动限并发增量扫库优化、手动识别/重刮削 API（Identify）、多版本电影合并、Findroid 离线下载、MKV `Chapters` 探测扩展、纯声明式 NixOS `module.nix` 收口 | 长期稳定运行、低内存（目标常驻 < 80 MiB）、扫库严格可控不触发网盘风控。 |

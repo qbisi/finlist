@@ -1560,3 +1560,184 @@ func TestAdminMountsAPIAndDynamicOAuthHotActivation(t *testing.T) {
 		t.Fatalf("expected 502 for upstream OAuth code exchange error, got %d", resp.StatusCode)
 	}
 }
+
+func TestAdminMountsAPI189CloudHotActivation(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	const (
+		c189Refresh = "SUPER-SECRET-189-REFRESH-TOKEN"
+		c189Access  = "SUPER-SECRET-189-ACCESS-TOKEN"
+	)
+
+	c189Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/getSessionForPC.action":
+			if r.URL.Query().Get("accessToken") != c189Access {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"res_code":      0,
+				"sessionKey":    "c189-hot-sk",
+				"sessionSecret": "c189-hot-secret",
+			})
+		case "/listFiles.action":
+			if r.Header.Get("SessionKey") != "c189-hot-sk" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileListAO": map[string]any{
+					"count":      1,
+					"folderList": []any{},
+					"fileList": []map[string]any{
+						{"id": "189-1", "name": "Hot189Movie.mkv", "size": 12345, "md5": "M189"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer c189Srv.Close()
+
+	store, err := db.Open(filepath.Join(tmpDir, "finlist.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	adminHash, _ := HashPassword("adminpw")
+	if _, err := store.EnsureUser(ctx, "admin", adminHash, true); err != nil {
+		t.Fatal(err)
+	}
+
+	v, err := vfs.New([]config.MountConfig{
+		{
+			Name:      "tianyi-main",
+			MountPath: "/189",
+			Type:      "189pc",
+			CloudType: "personal",
+		},
+	}, &testDBTokenStore{store: store},
+		vfs.WithCloud189Options(vfs.WithCloud189Endpoints(c189Srv.URL, c189Srv.URL)),
+	)
+	if err != nil {
+		t.Fatalf("vfs.New with unauthenticated 189pc mount: %v", err)
+	}
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			Listen:     "127.0.0.1:0",
+			ServerName: "finlist-189-test",
+			DataDir:    tmpDir,
+			CacheDir:   filepath.Join(tmpDir, "cache"),
+		},
+	}
+	srv, err := NewServer(cfg, store, v, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	doReq := func(method, reqPath string, body any, token string) (*http.Response, []byte) {
+		t.Helper()
+		var reader io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, ts.URL+reqPath, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("X-Emby-Token", token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, raw
+	}
+
+	_, rawAdmin := doReq(http.MethodPost, "/Users/AuthenticateByName", map[string]string{"Username": "admin", "Pw": "adminpw"}, "")
+	var adminAuth AuthenticationResult
+	if err := json.Unmarshal(rawAdmin, &adminAuth); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. GET /api/finlist/mounts reports 189pc NeedsAuth=true, CloudType=personal, zero secrets.
+	resp, rawMounts := doReq(http.MethodGet, "/api/finlist/mounts", nil, adminAuth.AccessToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/finlist/mounts status=%d body=%s", resp.StatusCode, string(rawMounts))
+	}
+	var mountsResp struct {
+		Mounts []vfs.MountStatus `json:"Mounts"`
+	}
+	if err := json.Unmarshal(rawMounts, &mountsResp); err != nil {
+		t.Fatalf("unmarshal mounts: %v", err)
+	}
+	if len(mountsResp.Mounts) != 1 || mountsResp.Mounts[0].Name != "tianyi-main" ||
+		mountsResp.Mounts[0].Type != "189pc" || mountsResp.Mounts[0].CloudType != "personal" ||
+		!mountsResp.Mounts[0].NeedsAuth || mountsResp.Mounts[0].Authorized {
+		t.Fatalf("unexpected 189pc mount status: %+v", mountsResp.Mounts)
+	}
+
+	if _, err := v.List(ctx, "/189"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+		t.Fatalf("expected ErrNotAuthenticated for /189 before auth, got %v", err)
+	}
+
+	// 2. OAuth2 auth-code exchange is unsupported (400) for 189pc.
+	if resp, _ := doReq(http.MethodPost, "/api/finlist/mounts/tianyi-main/token", map[string]string{"Code": "abc"}, adminAuth.AccessToken); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for auth-code exchange on 189pc mount, got %d", resp.StatusCode)
+	}
+
+	// 3. Push tokens via POST /api/finlist/mounts/tianyi-main/token -> persists to SQLite, leaks zero secrets, hot-activates.
+	resp, rawPush := doReq(http.MethodPost, "/api/finlist/mounts/tianyi-main/token", map[string]any{
+		"RefreshToken": c189Refresh,
+		"AccessToken":  c189Access,
+	}, adminAuth.AccessToken)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST 189pc token status=%d body=%s", resp.StatusCode, string(rawPush))
+	}
+	for _, forbidden := range []string{c189Refresh, c189Access, "RefreshToken", "AccessToken"} {
+		if strings.Contains(string(rawPush), forbidden) {
+			t.Fatalf("POST token response leaked %q: %s", forbidden, string(rawPush))
+		}
+	}
+	var pushResp struct {
+		Mount vfs.MountStatus `json:"Mount"`
+	}
+	if err := json.Unmarshal(rawPush, &pushResp); err != nil {
+		t.Fatal(err)
+	}
+	if !pushResp.Mount.Authorized || pushResp.Mount.NeedsAuth || pushResp.Mount.CloudType != "personal" {
+		t.Fatalf("unexpected 189pc status after token push: %+v", pushResp.Mount)
+	}
+
+	tok, err := store.LoadOAuthToken(ctx, "tianyi-main", "")
+	if err != nil || tok.RefreshToken != c189Refresh || tok.AccessToken != c189Access {
+		t.Fatalf("expected persisted 189pc token in SQLite, got %+v err=%v", tok, err)
+	}
+
+	objs, err := v.List(ctx, "/189")
+	if err != nil || len(objs) != 1 || objs[0].Name != "Hot189Movie.mkv" {
+		t.Fatalf("expected /189 to list files immediately without restart, got %+v err=%v", objs, err)
+	}
+}

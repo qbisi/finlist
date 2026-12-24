@@ -748,13 +748,20 @@ func TestCLIScanVersionAndExampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config.example.yaml: %v", err)
 	}
-	if len(exampleCfg.Mounts) < 4 || len(exampleCfg.Libraries) != 2 {
+	if len(exampleCfg.Mounts) < 5 || len(exampleCfg.Libraries) != 2 {
 		t.Fatalf("unexpected example config mounts=%d libraries=%d", len(exampleCfg.Mounts), len(exampleCfg.Libraries))
 	}
+	found189PC := false
 	for _, m := range exampleCfg.Mounts {
-		if (m.Type == "onedrive" || m.Type == "gdrive") && m.RefreshToken != "" {
+		if m.Type == "189pc" {
+			found189PC = true
+		}
+		if (m.Type == "onedrive" || m.Type == "gdrive" || m.Type == "189pc") && m.RefreshToken != "" {
 			t.Fatalf("expected config.example.yaml mount %q to omit refresh_token, got %q", m.Name, m.RefreshToken)
 		}
+	}
+	if !found189PC {
+		t.Fatalf("expected config.example.yaml to include a 189pc mount")
 	}
 
 	// 3. scan subcommand (all + targeted library by name)
@@ -1260,4 +1267,344 @@ mounts:
 			t.Fatal("timed out waiting for unix server shutdown")
 		}
 	})
+}
+
+func TestAuthInteractive189PC(t *testing.T) {
+	var qrMu sync.Mutex
+	qrPollCount := 0
+
+	c189Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/portal/unifyLoginForPC.action":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<script>var lt = "lt-e2e-189", paramId = "param-e2e-189", reqId = "req-e2e-189";</script>`)
+
+		case "/api/logbox/oauth2/getUUID.do":
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"uuid":       "qr-scan-uuid-189",
+				"encodeuuid": "enc-uuid-189",
+				"encryuuid":  "cry-uuid-189",
+			})
+
+		case "/api/logbox/oauth2/qrcodeLoginState.do":
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			qrMu.Lock()
+			qrPollCount++
+			step := qrPollCount
+			qrMu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			switch step {
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": -106, "msg": "waiting"})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": -11002, "msg": "scanned"})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":      0,
+					"redirectUrl": "https://m.cloud.189.cn/callback?ticket=qr-ok-189",
+				})
+			}
+
+		case "/api/oauth2/refreshToken.do":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("refreshToken") != "pasted-189-refresh-token" {
+				http.Error(w, `{"res_code":401,"res_message":"invalid refreshToken"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"res_code":     0,
+				"accessToken":  "refreshed-family-access-token",
+				"refreshToken": "rotated-family-refresh-token",
+				"expiresIn":    7200,
+			})
+
+		case "/getSessionForPC.action":
+			w.Header().Set("Content-Type", "application/json")
+			q := r.URL.Query()
+			if q.Get("redirectURL") == "https://m.cloud.189.cn/callback?ticket=qr-ok-189" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"res_code":            0,
+					"loginName":           "13800138000",
+					"accessToken":         "qr-189-access-token",
+					"refreshToken":        "qr-189-refresh-token",
+					"expiresIn":           7200,
+					"sessionKey":          "sk-qr-189",
+					"sessionSecret":       "sec-qr-189-secret",
+					"familySessionKey":    "fsk-qr-189",
+					"familySessionSecret": "fsec-qr-189-secret",
+				})
+				return
+			}
+			switch q.Get("accessToken") {
+			case "qr-189-access-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"res_code":            0,
+					"loginName":           "13800138000",
+					"sessionKey":          "sk-qr-189",
+					"sessionSecret":       "sec-qr-189-secret",
+					"familySessionKey":    "fsk-qr-189",
+					"familySessionSecret": "fsec-qr-189-secret",
+				})
+			case "refreshed-family-access-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"res_code":            0,
+					"loginName":           "13800138000",
+					"sessionKey":          "sk-fam-189",
+					"sessionSecret":       "sec-fam-189-secret",
+					"familySessionKey":    "fsk-fam-189",
+					"familySessionSecret": "fsec-fam-189-secret",
+				})
+			default:
+				http.Error(w, `{"res_code":401,"res_message":"invalid accessToken"}`, http.StatusUnauthorized)
+			}
+
+		case "/listFiles.action":
+			if r.Header.Get("SessionKey") != "sk-qr-189" || r.Header.Get("Signature") == "" {
+				http.Error(w, `{"errorCode":"InvalidSessionKey","errorMsg":"bad session"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileListAO": map[string]any{
+					"count":      1,
+					"folderList": []any{},
+					"fileList": []map[string]any{
+						{
+							"id":         18901,
+							"name":       "TianyiMovie.mp4",
+							"size":       4096,
+							"md5":        "md5-tianyi-1",
+							"lastOpTime": "2026-02-01 10:00:00",
+						},
+					},
+				},
+			})
+
+		case "/family/manage/getFamilyList.action":
+			if r.Header.Get("SessionKey") != "fsk-fam-189" || r.Header.Get("Signature") == "" {
+				http.Error(w, `{"errorCode":"InvalidSessionKey","errorMsg":"bad family session"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"familyInfoResp": []map[string]any{
+					{"familyId": 9001, "remarkName": "MyFamily"},
+				},
+			})
+
+		case "/family/file/listFiles.action":
+			if r.Header.Get("SessionKey") != "fsk-fam-189" || r.Header.Get("Signature") == "" || r.URL.Query().Get("familyId") != "9001" {
+				http.Error(w, `{"errorCode":"InvalidSessionKey","errorMsg":"bad family list"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileListAO": map[string]any{
+					"count":      1,
+					"folderList": []any{},
+					"fileList": []map[string]any{
+						{
+							"id":         18902,
+							"name":       "FamilyEpisode.mkv",
+							"size":       8192,
+							"md5":        "md5-family-1",
+							"lastOpTime": "2026-02-02 11:00:00",
+						},
+					},
+				},
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer c189Srv.Close()
+
+	tmpDir := t.TempDir()
+	cfgYAML := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  server_name: "finlist-189pc-auth"
+  data_dir: %q
+  cache_dir: %q
+  log_level: "error"
+auth:
+  username: "admin"
+  password: "secret-password"
+mounts:
+  - name: "c189-personal"
+    mount_path: "/189"
+    type: "189pc"
+    cloud_type: "personal"
+  - name: "c189-family"
+    mount_path: "/189-family"
+    type: "189pc"
+    cloud_type: "family"
+`, filepath.Join(tmpDir, "data"), filepath.Join(tmpDir, "cache"))
+
+	cfg, err := config.Parse([]byte(cfgYAML))
+	if err != nil {
+		t.Fatalf("parse 189pc config without refresh_token: %v", err)
+	}
+
+	ctx := context.Background()
+	app, err := buildAppWithVFSOptions(
+		ctx,
+		cfg,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		vfs.WithCloud189Options(
+			vfs.WithCloud189Endpoints(c189Srv.URL, c189Srv.URL),
+			vfs.WithCloud189WebBaseURL(c189Srv.URL),
+			vfs.WithCloud189HTTPClient(c189Srv.Client()),
+		),
+	)
+	if err != nil {
+		t.Fatalf("buildAppWithVFSOptions: %v", err)
+	}
+	defer func() { _ = app.Close() }()
+
+	// Both 189pc mounts boot cleanly in unauthorized state.
+	if _, err := app.vfs.List(ctx, "/189"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+		t.Fatalf("expected ErrNotAuthenticated on /189 before auth, got %v", err)
+	}
+	if _, err := app.vfs.List(ctx, "/189-family"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+		t.Fatalf("expected ErrNotAuthenticated on /189-family before auth, got %v", err)
+	}
+
+	ts := httptest.NewServer(app.server)
+	defer ts.Close()
+
+	// 1. Interactive QR Code flow for c189-personal (menu selection by name + method "1").
+	var stdout, stderr bytes.Buffer
+	err = runAuthWithHooks(
+		[]string{"--server", ts.URL},
+		strings.NewReader("admin\nsecret-password\nc189-personal\n1\n"),
+		&stdout,
+		&stderr,
+		authHooks{
+			cloud189AuthBaseURL:  c189Srv.URL,
+			cloud189APIBaseURL:   c189Srv.URL,
+			cloud189WebBaseURL:   c189Srv.URL,
+			cloud189HTTPClient:   c189Srv.Client(),
+			cloud189PollInterval: 5 * time.Millisecond,
+			disableBrowserOpen:   true,
+		},
+	)
+	if err != nil {
+		t.Fatalf("interactive 189pc QR auth failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	outStr := stdout.String()
+	errStr := stderr.String()
+	if !strings.Contains(outStr, "(189pc/personal)") || !strings.Contains(outStr, "(189pc/family)") || !strings.Contains(outStr, "[needs auth]") {
+		t.Fatalf("expected 189pc personal/family menu entries in stdout:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "[1] QR Code login") || !strings.Contains(outStr, "[2] Paste existing refresh_token / access_token") {
+		t.Fatalf("expected 189pc login method prompt in stdout:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, `Success: mount "c189-personal"`) {
+		t.Fatalf("expected success message for c189-personal:\n%s", outStr)
+	}
+	if !strings.Contains(errStr, "/api/logbox/oauth2/image.do") || !strings.Contains(errStr, "qr-scan-uuid-189") || !strings.Contains(errStr, "QR code scanned!") {
+		t.Fatalf("expected QR image URL, scan link, and scanned notice on stderr:\n%s", errStr)
+	}
+	for _, secret := range []string{"qr-189-refresh-token", "qr-189-access-token"} {
+		if strings.Contains(outStr, secret) || strings.Contains(errStr, secret) {
+			t.Fatalf("CLI output must not leak raw 189pc token %q", secret)
+		}
+	}
+
+	// Verify immediate hot activation without restart on /189.
+	personalObjs, err := app.vfs.List(ctx, "/189")
+	if err != nil {
+		t.Fatalf("expected /189 to be hot-activated after QR auth, got err=%v", err)
+	}
+	if len(personalObjs) != 1 || personalObjs[0].Name != "TianyiMovie.mp4" {
+		t.Fatalf("unexpected /189 listing after QR auth: %+v", personalObjs)
+	}
+
+	// 2. Interactive paste-token fallback for c189-family (method "2", refresh_token only).
+	stdout.Reset()
+	stderr.Reset()
+	err = runAuthWithHooks(
+		[]string{"--server", ts.URL},
+		strings.NewReader("admin\nsecret-password\nc189-family\n2\npasted-189-refresh-token\n\n"),
+		&stdout,
+		&stderr,
+		authHooks{disableBrowserOpen: true},
+	)
+	if err != nil {
+		t.Fatalf("interactive 189pc paste-token auth failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	outStr = stdout.String()
+	errStr = stderr.String()
+	if !strings.Contains(outStr, "[authorized]") || !strings.Contains(outStr, `Success: mount "c189-family"`) {
+		t.Fatalf("expected authorized personal mount and success for c189-family:\n%s", outStr)
+	}
+	for _, secret := range []string{"pasted-189-refresh-token", "refreshed-family-access-token", "rotated-family-refresh-token"} {
+		if strings.Contains(outStr, secret) || strings.Contains(errStr, secret) {
+			t.Fatalf("CLI output must not leak pasted/rotated 189pc token %q", secret)
+		}
+	}
+
+	// Verify immediate hot activation without restart on /189-family (including refresh + auto familyId).
+	familyObjs, err := app.vfs.List(ctx, "/189-family")
+	if err != nil {
+		t.Fatalf("expected /189-family to be hot-activated after paste-token auth, got err=%v", err)
+	}
+	if len(familyObjs) != 1 || familyObjs[0].Name != "FamilyEpisode.mkv" {
+		t.Fatalf("unexpected /189-family listing after paste-token auth: %+v", familyObjs)
+	}
+
+	// Verify GET /api/finlist/mounts reports both mounts authorized and leaks zero secrets.
+	apiClient, err := newFinlistAPIClient(ts.URL)
+	if err != nil {
+		t.Fatalf("newFinlistAPIClient: %v", err)
+	}
+	adminTok, err := apiClient.authenticate(ctx, "admin", "secret-password")
+	if err != nil {
+		t.Fatalf("authenticate admin: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/finlist/mounts", nil)
+	req.Header.Set("X-Emby-Token", adminTok)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/finlist/mounts: %v", err)
+	}
+	rawMounts, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/finlist/mounts status=%d body=%s", resp.StatusCode, rawMounts)
+	}
+	for _, secret := range []string{"qr-189-refresh-token", "qr-189-access-token", "pasted-189-refresh-token", "rotated-family-refresh-token", "refreshed-family-access-token"} {
+		if strings.Contains(string(rawMounts), secret) {
+			t.Fatalf("GET /api/finlist/mounts leaked secret %q: %s", secret, rawMounts)
+		}
+	}
+	var parsed finlistMountsResponse
+	if err := json.Unmarshal(rawMounts, &parsed); err != nil {
+		t.Fatalf("decode mounts: %v", err)
+	}
+	if len(parsed.Mounts) != 2 {
+		t.Fatalf("expected 2 189pc mounts, got %+v", parsed.Mounts)
+	}
+	for _, m := range parsed.Mounts {
+		if m.Type != "189pc" || !m.Authorized || m.NeedsAuth || (m.CloudType != "personal" && m.CloudType != "family") {
+			t.Fatalf("unexpected 189pc mount status: %+v", m)
+		}
+	}
 }

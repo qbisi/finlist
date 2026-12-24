@@ -207,18 +207,51 @@ mounts:
     type: "gdrive"
     client_id: "gd-client-id"
     client_secret: "gd-client-secret"
+  - name: "c189-personal"
+    mount_path: "/189"
+    type: "189pc"
+  - name: "c189-family"
+    mount_path: "/189-family"
+    type: "189PC"
+    cloud_type: "FAMILY"
+    proxy: true
+  - name: "c189-custom"
+    mount_path: "/189-custom"
+    type: "189pc"
+    cloud_type: "family"
+    family_id: "998877"
+    root_folder_id: "-11"
+    link_ttl: 5m
 `
 	cfg, err := Parse([]byte(yamlCfg))
 	if err != nil {
 		t.Fatalf("Parse dynamic OAuth mounts without refresh_token failed: %v", err)
 	}
-	if len(cfg.Mounts) != 3 {
-		t.Fatalf("expected 3 mounts, got %d", len(cfg.Mounts))
+	if len(cfg.Mounts) != 6 {
+		t.Fatalf("expected 6 mounts, got %d", len(cfg.Mounts))
 	}
 	for _, m := range cfg.Mounts {
 		if m.RefreshToken != "" {
 			t.Fatalf("expected empty RefreshToken for %q, got %q", m.Name, m.RefreshToken)
 		}
+	}
+
+	cPersonal := cfg.Mounts[3]
+	if cPersonal.Type != "189pc" || cPersonal.CloudType != "personal" || cPersonal.RootFolderID != "-11" ||
+		cPersonal.LinkTTL != 10*time.Minute || cPersonal.Proxy {
+		t.Fatalf("unexpected 189pc personal defaults: %+v", cPersonal)
+	}
+
+	cFamily := cfg.Mounts[4]
+	if cFamily.Type != "189pc" || cFamily.CloudType != "family" || cFamily.RootFolderID != "" ||
+		cFamily.LinkTTL != 10*time.Minute || !cFamily.Proxy || cFamily.FamilyID != "" {
+		t.Fatalf("unexpected 189pc family defaults: %+v", cFamily)
+	}
+
+	cCustom := cfg.Mounts[5]
+	if cCustom.Type != "189pc" || cCustom.CloudType != "family" || cCustom.FamilyID != "998877" ||
+		cCustom.RootFolderID != "" || cCustom.LinkTTL != 5*time.Minute {
+		t.Fatalf("unexpected 189pc custom config: %+v", cCustom)
 	}
 }
 
@@ -327,6 +360,17 @@ mounts:
     client_secret: "csec"
 `,
 			wantErr: "requires client_id and client_secret",
+		},
+		{
+			name: "189pc invalid cloud_type",
+			yaml: `
+mounts:
+  - name: "c189"
+    mount_path: "/189"
+    type: "189pc"
+    cloud_type: "enterprise"
+`,
+			wantErr: "unsupported cloud_type",
 		},
 		{
 			name: "alias missing targets",
