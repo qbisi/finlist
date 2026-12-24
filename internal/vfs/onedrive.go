@@ -109,12 +109,12 @@ type OneDriveDriver struct {
 }
 
 // NewOneDriveDriver creates a new OneDrive/SharePoint read-only VFS driver.
+// RefreshToken is optional; if omitted and no persisted token exists in store,
+// the driver initializes cleanly in an unauthorized state and returns
+// ErrNotAuthenticated on List/Get/Link until authorized via SetToken or ExchangeAuthCode.
 func NewOneDriveDriver(cfg config.MountConfig, store TokenStore, opts ...OneDriveOption) (*OneDriveDriver, error) {
 	if strings.TrimSpace(cfg.ClientID) == "" {
 		return nil, fmt.Errorf("onedrive driver %q: client_id is required", cfg.Name)
-	}
-	if strings.TrimSpace(cfg.RefreshToken) == "" {
-		return nil, fmt.Errorf("onedrive driver %q: refresh_token is required", cfg.Name)
 	}
 	if cfg.IsSharePoint && strings.TrimSpace(cfg.SiteID) == "" {
 		return nil, fmt.Errorf("onedrive driver %q: site_id is required for sharepoint", cfg.Name)
@@ -128,17 +128,24 @@ func NewOneDriveDriver(cfg config.MountConfig, store TokenStore, opts ...OneDriv
 	if !ok {
 		return nil, fmt.Errorf("onedrive driver %q: unsupported region %q", cfg.Name, cfg.Region)
 	}
+	cfg.Region = region
 
 	linkTTL := cfg.LinkTTL
 	if linkTTL <= 0 {
 		linkTTL = defaultOneDriveLinkTTL
 	}
 	cfg.RootPath = CleanPath(cfg.RootPath)
+	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
+
+	seedHash := ""
+	if cfg.RefreshToken != "" {
+		seedHash = SeedHash(cfg.RefreshToken)
+	}
 
 	d := &OneDriveDriver{
 		cfg:          cfg,
 		store:        store,
-		seedHash:     SeedHash(cfg.RefreshToken),
+		seedHash:     seedHash,
 		oauthBaseURL: host.OAuth,
 		apiBaseURL:   host.API,
 		linkTTL:      linkTTL,
@@ -152,11 +159,107 @@ func NewOneDriveDriver(cfg config.MountConfig, store TokenStore, opts ...OneDriv
 			opt(d)
 		}
 	}
+
+	if d.store != nil {
+		loadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rt, at, exp, ok, err := d.store.LoadOAuthToken(loadCtx, d.cfg.Name, d.seedHash)
+		cancel()
+		if err == nil {
+			if ok {
+				if rt != "" {
+					d.refreshToken = rt
+				}
+				d.accessToken = at
+				d.tokenExpiresAt = exp
+			}
+			d.loadedFromStore = true
+		}
+	}
 	return d, nil
 }
 
 func (d *OneDriveDriver) Name() string { return d.cfg.Name }
 func (d *OneDriveDriver) Type() string { return "onedrive" }
+
+// AuthStatus returns the public authorization status of this OneDrive mount without exposing secrets.
+func (d *OneDriveDriver) AuthStatus() MountStatus {
+	d.tokenMu.Lock()
+	authorized := strings.TrimSpace(d.refreshToken) != "" || (d.accessToken != "" && d.now().Before(d.tokenExpiresAt))
+	d.tokenMu.Unlock()
+
+	return MountStatus{
+		Name:         d.cfg.Name,
+		MountPath:    CleanPath(d.cfg.MountPath),
+		Type:         d.Type(),
+		Authorized:   authorized,
+		NeedsAuth:    !authorized,
+		ClientID:     d.cfg.ClientID,
+		Region:       d.cfg.Region,
+		IsSharePoint: d.cfg.IsSharePoint,
+	}
+}
+
+// SetToken updates in-memory OAuth tokens under the refresh mutex and persists them
+// to TokenStore with seedHash="" so interactive authorization takes precedence immediately.
+func (d *OneDriveDriver) SetToken(ctx context.Context, refreshToken, accessToken string, expiresAt time.Time) error {
+	refreshToken = strings.TrimSpace(refreshToken)
+	accessToken = strings.TrimSpace(accessToken)
+	if refreshToken == "" {
+		return fmt.Errorf("%w: onedrive %q refresh_token must not be empty", ErrInvalidOAuthInput, d.cfg.Name)
+	}
+
+	d.tokenMu.Lock()
+	defer d.tokenMu.Unlock()
+
+	if d.store != nil {
+		if err := d.store.SaveOAuthToken(ctx, d.cfg.Name, "", refreshToken, accessToken, expiresAt); err != nil {
+			return fmt.Errorf("onedrive %q: persist oauth token: %w", d.cfg.Name, err)
+		}
+	}
+	d.seedHash = ""
+	d.refreshToken = refreshToken
+	d.accessToken = accessToken
+	d.tokenExpiresAt = expiresAt
+	d.loadedFromStore = true
+	return nil
+}
+
+// ExchangeAuthCode exchanges an OAuth2 authorization code using this mount's server-side
+// client_id and optional client_secret, then persists and hot-activates the resulting tokens.
+func (d *OneDriveDriver) ExchangeAuthCode(ctx context.Context, code, redirectURI, codeVerifier string) error {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return fmt.Errorf("%w: onedrive %q code must not be empty", ErrInvalidOAuthInput, d.cfg.Name)
+	}
+	redirectURI = strings.TrimSpace(redirectURI)
+	if redirectURI == "" {
+		redirectURI = strings.TrimSpace(d.cfg.RedirectURI)
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("client_id", d.cfg.ClientID)
+	form.Set("code", code)
+	if redirectURI != "" {
+		form.Set("redirect_uri", redirectURI)
+	}
+	if d.cfg.ClientSecret != "" {
+		form.Set("client_secret", d.cfg.ClientSecret)
+	}
+	if cv := strings.TrimSpace(codeVerifier); cv != "" {
+		form.Set("code_verifier", cv)
+	}
+
+	tokenURL := d.oauthBaseURL + "/common/oauth2/v2.0/token"
+	res, err := exchangeAuthorizationCodeWithClock(ctx, d.httpClient, tokenURL, form, "onedrive", d.now)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(res.RefreshToken) == "" {
+		return fmt.Errorf("onedrive %q: token exchange did not return a refresh_token (ensure offline_access scope)", d.cfg.Name)
+	}
+	return d.SetToken(ctx, res.RefreshToken, res.AccessToken, res.ExpiresAt)
+}
 
 func (d *OneDriveDriver) fullRemotePath(relPath string) string {
 	return joinVFSPath(d.cfg.RootPath, relPath)
@@ -226,6 +329,10 @@ func (d *OneDriveDriver) ensureAccessToken(ctx context.Context, forceRefresh boo
 	// If another goroutine already refreshed past failedToken, reuse the fresh token.
 	if forceRefresh && failedToken != "" && d.accessToken != "" && d.accessToken != failedToken && now.Before(d.tokenExpiresAt) {
 		return d.accessToken, nil
+	}
+
+	if strings.TrimSpace(d.refreshToken) == "" {
+		return "", ErrNotAuthenticated
 	}
 
 	form := url.Values{}

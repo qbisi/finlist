@@ -8,8 +8,10 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/qbisi/finlist/internal/db"
+	"github.com/qbisi/finlist/internal/vfs"
 )
 
 // ErrScanAlreadyRunning indicates a manual library scan is already in progress.
@@ -18,6 +20,15 @@ var ErrScanAlreadyRunning = errors.New("scan already running")
 type triggerScanRequest struct {
 	LibraryID string `json:"library_id"`
 	LibIDAlt  string `json:"libraryId"`
+}
+
+type updateMountTokenRequest struct {
+	RefreshToken string `json:"RefreshToken"`
+	AccessToken  string `json:"AccessToken"`
+	ExpiresAt    string `json:"ExpiresAt"`
+	Code         string `json:"Code"`
+	RedirectURI  string `json:"RedirectURI"`
+	CodeVerifier string `json:"CodeVerifier"`
 }
 
 func isScanRunningErr(err error) bool {
@@ -55,7 +66,12 @@ func (s *Server) handleAdminScan(w http.ResponseWriter, r *http.Request) {
 		libraryID = db.NormalizeID(req.LibIDAlt)
 	}
 
-	asyncMode, _ := queryBool(r, "async")
+	asyncMode := true
+	if syncFlag, ok := queryBool(r, "sync"); ok && syncFlag {
+		asyncMode = false
+	} else if asyncFlag, ok := queryBool(r, "async"); ok {
+		asyncMode = asyncFlag
+	}
 
 	if !s.scanRunning.CompareAndSwap(false, true) {
 		writeError(w, http.StatusConflict, "A library scan is already in progress")
@@ -66,13 +82,22 @@ func (s *Server) handleAdminScan(w http.ResponseWriter, r *http.Request) {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			defer s.scanRunning.Store(false)
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					s.scanRunning.Store(false)
+				}
+			}
+			defer release()
+
 			var err error
 			if libraryID != "" {
 				err = s.scanner.ScanLibrary(s.bgCtx, libraryID)
 			} else {
 				err = s.scanner.ScanAll(s.bgCtx)
 			}
+			release()
 			if err != nil {
 				s.logger.Warn("async manual scan failed", "library_id", libraryID, "error", err)
 				return
@@ -122,8 +147,18 @@ func (s *Server) handleLibraryRefresh(w http.ResponseWriter, r *http.Request) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer s.scanRunning.Store(false)
-		if err := s.scanner.ScanAll(s.bgCtx); err != nil {
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				s.scanRunning.Store(false)
+			}
+		}
+		defer release()
+
+		err := s.scanner.ScanAll(s.bgCtx)
+		release()
+		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				s.logger.Warn("library refresh scan failed", "error", err)
 			}
@@ -155,6 +190,104 @@ func (s *Server) handleAdminHealth(w http.ResponseWriter, r *http.Request) {
 		resp["scan"] = s.scanner.Status()
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAdminListMounts(w http.ResponseWriter, r *http.Request) {
+	mounts := []vfs.MountStatus{}
+	if s.vfs != nil {
+		if listed := s.vfs.ListMountStatuses(); listed != nil {
+			mounts = listed
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"Mounts": mounts,
+	})
+}
+
+func (s *Server) handleAdminUpdateMountToken(w http.ResponseWriter, r *http.Request) {
+	if s.vfs == nil {
+		writeError(w, http.StatusServiceUnavailable, "VFS unavailable")
+		return
+	}
+
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "Mount name is required")
+		return
+	}
+
+	var req updateMountTokenRequest
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid mount token request payload")
+		return
+	}
+
+	code := strings.TrimSpace(req.Code)
+	refreshToken := strings.TrimSpace(req.RefreshToken)
+	accessToken := strings.TrimSpace(req.AccessToken)
+	if code == "" && refreshToken == "" && accessToken == "" {
+		writeError(w, http.StatusBadRequest, "Either Code, RefreshToken, or AccessToken is required")
+		return
+	}
+
+	if code != "" {
+		if err := s.vfs.ExchangeMountAuthCode(
+			r.Context(),
+			name,
+			code,
+			strings.TrimSpace(req.RedirectURI),
+			strings.TrimSpace(req.CodeVerifier),
+		); err != nil {
+			writeMountTokenError(w, err, true)
+			return
+		}
+	} else {
+		var expiresAt time.Time
+		if rawExp := strings.TrimSpace(req.ExpiresAt); rawExp != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, rawExp)
+			if err != nil {
+				parsed, err = time.Parse(time.RFC3339, rawExp)
+			}
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "Invalid ExpiresAt timestamp (expected RFC3339)")
+				return
+			}
+			expiresAt = parsed.UTC()
+		}
+
+		if err := s.vfs.UpdateMountToken(
+			r.Context(),
+			name,
+			refreshToken,
+			accessToken,
+			expiresAt,
+		); err != nil {
+			writeMountTokenError(w, err, false)
+			return
+		}
+	}
+
+	status, err := s.vfs.MountStatus(name)
+	if err != nil {
+		writeMountTokenError(w, err, false)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"Mount": status,
+	})
+}
+
+func writeMountTokenError(w http.ResponseWriter, err error, isCodeExchange bool) {
+	switch {
+	case errors.Is(err, vfs.ErrNoMount):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, vfs.ErrOAuthUnsupported), errors.Is(err, vfs.ErrInvalidOAuthInput):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case isCodeExchange:
+		writeError(w, http.StatusBadGateway, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
 }
 
 // serveSPA serves static frontend assets from cfg.Server.WebDir with index.html fallback.

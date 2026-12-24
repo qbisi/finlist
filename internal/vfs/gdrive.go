@@ -120,6 +120,9 @@ type GDriveDriver struct {
 }
 
 // NewGDriveDriver creates a new Google Drive v3 read-only VFS driver.
+// For OAuth mounts, RefreshToken is optional; if omitted and no persisted token
+// exists in store, the driver initializes cleanly in an unauthorized state and
+// returns ErrNotAuthenticated on List/Get/Link until authorized via SetToken or ExchangeAuthCode.
 func NewGDriveDriver(cfg config.MountConfig, store TokenStore, opts ...GDriveOption) (*GDriveDriver, error) {
 	rootID := strings.TrimSpace(cfg.RootFolderID)
 	if rootID == "" {
@@ -130,11 +133,17 @@ func NewGDriveDriver(cfg config.MountConfig, store TokenStore, opts ...GDriveOpt
 	if linkTTL <= 0 {
 		linkTTL = defaultGDriveLinkTTL
 	}
+	cfg.RefreshToken = strings.TrimSpace(cfg.RefreshToken)
+
+	seedHash := ""
+	if cfg.RefreshToken != "" {
+		seedHash = SeedHash(cfg.RefreshToken)
+	}
 
 	d := &GDriveDriver{
 		cfg:          cfg,
 		store:        store,
-		seedHash:     SeedHash(cfg.RefreshToken),
+		seedHash:     seedHash,
 		rootID:       rootID,
 		tokenURL:     defaultGDriveTokenURL,
 		apiBaseURL:   defaultGDriveAPIBaseURL,
@@ -157,14 +166,30 @@ func NewGDriveDriver(cfg config.MountConfig, store TokenStore, opts ...GDriveOpt
 			d.tokenURL = sa.TokenURI
 		}
 	} else {
-		if strings.TrimSpace(cfg.ClientID) == "" || strings.TrimSpace(cfg.ClientSecret) == "" || strings.TrimSpace(cfg.RefreshToken) == "" {
-			return nil, fmt.Errorf("gdrive driver %q: client_id, client_secret, and refresh_token (or service_account_file) are required", cfg.Name)
+		if strings.TrimSpace(cfg.ClientID) == "" || strings.TrimSpace(cfg.ClientSecret) == "" {
+			return nil, fmt.Errorf("gdrive driver %q: client_id and client_secret (or service_account_file) are required", cfg.Name)
 		}
 	}
 
 	for _, opt := range opts {
 		if opt != nil {
 			opt(d)
+		}
+	}
+
+	if d.saCreds == nil && d.store != nil {
+		loadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rt, at, exp, ok, err := d.store.LoadOAuthToken(loadCtx, d.cfg.Name, d.seedHash)
+		cancel()
+		if err == nil {
+			if ok {
+				if rt != "" {
+					d.refreshToken = rt
+				}
+				d.accessToken = at
+				d.tokenExpiresAt = exp
+			}
+			d.loadedFromStore = true
 		}
 	}
 	return d, nil
@@ -202,6 +227,120 @@ func loadServiceAccount(filePath string) (*gdServiceAccount, *rsa.PrivateKey, er
 
 func (d *GDriveDriver) Name() string { return d.cfg.Name }
 func (d *GDriveDriver) Type() string { return "gdrive" }
+
+// AuthStatus returns the public authorization status of this Google Drive mount without exposing secrets.
+func (d *GDriveDriver) AuthStatus() MountStatus {
+	authorized := true
+	if d.saCreds == nil {
+		d.tokenMu.Lock()
+		authorized = strings.TrimSpace(d.refreshToken) != "" || (d.accessToken != "" && d.now().Before(d.tokenExpiresAt))
+		d.tokenMu.Unlock()
+	}
+	return MountStatus{
+		Name:       d.cfg.Name,
+		MountPath:  CleanPath(d.cfg.MountPath),
+		Type:       d.Type(),
+		Authorized: authorized,
+		NeedsAuth:  !authorized,
+		ClientID:   d.cfg.ClientID,
+	}
+}
+
+// SetToken updates in-memory OAuth tokens under the refresh mutex and persists them
+// to TokenStore with seedHash="" so interactive authorization takes precedence immediately.
+func (d *GDriveDriver) SetToken(ctx context.Context, refreshToken, accessToken string, expiresAt time.Time) error {
+	if d.saCreds != nil {
+		return fmt.Errorf("%w: gdrive %q uses a service account", ErrOAuthUnsupported, d.cfg.Name)
+	}
+	refreshToken = strings.TrimSpace(refreshToken)
+	accessToken = strings.TrimSpace(accessToken)
+	if refreshToken == "" {
+		return fmt.Errorf("%w: gdrive %q refresh_token must not be empty", ErrInvalidOAuthInput, d.cfg.Name)
+	}
+
+	d.tokenMu.Lock()
+	if d.store != nil {
+		if err := d.store.SaveOAuthToken(ctx, d.cfg.Name, "", refreshToken, accessToken, expiresAt); err != nil {
+			d.tokenMu.Unlock()
+			return fmt.Errorf("gdrive %q: persist oauth token: %w", d.cfg.Name, err)
+		}
+	}
+	d.seedHash = ""
+	d.refreshToken = refreshToken
+	d.accessToken = accessToken
+	d.tokenExpiresAt = expiresAt
+	d.loadedFromStore = true
+	d.tokenMu.Unlock()
+
+	d.idMu.Lock()
+	clear(d.idCache)
+	d.idMu.Unlock()
+	return nil
+}
+
+// ExchangeAuthCode exchanges a Google OAuth2 authorization code using this mount's
+// server-side client_id and client_secret, then persists and hot-activates the tokens.
+func (d *GDriveDriver) ExchangeAuthCode(ctx context.Context, code, redirectURI, codeVerifier string) error {
+	if d.saCreds != nil {
+		return fmt.Errorf("%w: gdrive %q uses a service account", ErrOAuthUnsupported, d.cfg.Name)
+	}
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return fmt.Errorf("%w: gdrive %q code must not be empty", ErrInvalidOAuthInput, d.cfg.Name)
+	}
+	redirectURI = strings.TrimSpace(redirectURI)
+	if redirectURI == "" {
+		redirectURI = strings.TrimSpace(d.cfg.RedirectURI)
+	}
+	if redirectURI == "" {
+		return fmt.Errorf("%w: gdrive %q redirect_uri is required for auth code exchange", ErrInvalidOAuthInput, d.cfg.Name)
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("client_id", d.cfg.ClientID)
+	form.Set("client_secret", d.cfg.ClientSecret)
+	form.Set("code", code)
+	form.Set("redirect_uri", redirectURI)
+	if cv := strings.TrimSpace(codeVerifier); cv != "" {
+		form.Set("code_verifier", cv)
+	}
+
+	res, err := exchangeAuthorizationCodeWithClock(ctx, d.httpClient, d.tokenURL, form, "gdrive", d.now)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(res.RefreshToken) == "" {
+		return fmt.Errorf("gdrive %q: token exchange did not return a refresh_token (ensure access_type=offline&prompt=consent)", d.cfg.Name)
+	}
+	return d.SetToken(ctx, res.RefreshToken, res.AccessToken, res.ExpiresAt)
+}
+
+func (d *GDriveDriver) requireAuthenticated(ctx context.Context) error {
+	if d.saCreds != nil {
+		return nil
+	}
+	d.tokenMu.Lock()
+	defer d.tokenMu.Unlock()
+	if !d.loadedFromStore && d.store != nil {
+		rt, at, exp, ok, err := d.store.LoadOAuthToken(ctx, d.cfg.Name, d.seedHash)
+		if err != nil {
+			return fmt.Errorf("gdrive %q: load oauth token: %w", d.cfg.Name, err)
+		}
+		if ok {
+			if rt != "" {
+				d.refreshToken = rt
+			}
+			d.accessToken = at
+			d.tokenExpiresAt = exp
+		}
+		d.loadedFromStore = true
+	}
+	if strings.TrimSpace(d.refreshToken) == "" && (d.accessToken == "" || !d.now().Before(d.tokenExpiresAt)) {
+		return ErrNotAuthenticated
+	}
+	return nil
+}
 
 type gdTokenResponse struct {
 	AccessToken      string `json:"access_token"`
@@ -271,6 +410,9 @@ func (d *GDriveDriver) ensureAccessToken(ctx context.Context, forceRefresh bool,
 		form.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
 		form.Set("assertion", assertion)
 	} else {
+		if strings.TrimSpace(d.refreshToken) == "" {
+			return "", time.Time{}, ErrNotAuthenticated
+		}
 		// Intentionally omit redirect_uri on OAuth refresh.
 		form.Set("grant_type", "refresh_token")
 		form.Set("client_id", d.cfg.ClientID)
@@ -694,6 +836,11 @@ func (d *GDriveDriver) List(ctx context.Context, relPath string) ([]Obj, error) 
 
 func (d *GDriveDriver) Get(ctx context.Context, relPath string) (Obj, error) {
 	cleanRel := CleanPath(relPath)
+	if cleanRel == "/" {
+		if err := d.requireAuthenticated(ctx); err != nil {
+			return Obj{}, err
+		}
+	}
 	f, err := d.resolvePathToFile(ctx, cleanRel)
 	if err != nil {
 		return Obj{}, err

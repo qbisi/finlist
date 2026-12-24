@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	// JellyfinCompatVersion satisfies Findroid v1.x and @jellyfin/sdk@0.13.0 version checks.
-	JellyfinCompatVersion = "10.11.0"
+	// JellyfinCompatVersion satisfies Findroid v1.x and @jellyfin/sdk@0.13.0 (>= 10.11.1) version checks.
+	JellyfinCompatVersion = "10.11.11"
 	// JellyfinProductName is the server product name expected by Jellyfin clients.
 	JellyfinProductName = "Jellyfin Server"
 )

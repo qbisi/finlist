@@ -119,6 +119,7 @@ func (s *Server) Close() {
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	canonical, isAPI := canonicalizeAPIPath(r.URL.Path)
 	if isAPI {
+		canonical = preserveFinlistMountNameCase(r.URL.Path, canonical)
 		clone := r.Clone(r.Context())
 		u := *r.URL
 		u.Path = canonical
@@ -276,10 +277,31 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/finlist/scan", s.requireAdmin(s.handleAdminScan))
 	m.HandleFunc("GET /api/finlist/scan/status", s.requireAdmin(s.handleAdminScanStatus))
 	m.HandleFunc("GET /api/finlist/health", s.handleAdminHealth)
+	m.HandleFunc("GET /api/finlist/mounts", s.requireAdmin(s.handleAdminListMounts))
+	m.HandleFunc("POST /api/finlist/mounts/{name}/token", s.requireAdmin(s.handleAdminUpdateMountToken))
 	m.HandleFunc("POST /library/refresh", s.requireAdmin(s.handleLibraryRefresh))
 
 	// Explicit JSON 404 fallback for unmatched API paths.
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "Not found")
 	})
+}
+
+func preserveFinlistMountNameCase(rawPath, canonical string) string {
+	if !strings.HasPrefix(canonical, "/api/finlist/mounts/") {
+		return canonical
+	}
+	rawSegs := strings.Split(strings.TrimPrefix(rawPath, "/"), "/")
+	if len(rawSegs) > 1 && rawSegs[len(rawSegs)-1] == "" {
+		rawSegs = rawSegs[:len(rawSegs)-1]
+	}
+	if len(rawSegs) > 1 && strings.EqualFold(rawSegs[0], "emby") {
+		rawSegs = rawSegs[1:]
+	}
+	canSegs := strings.Split(strings.TrimPrefix(canonical, "/"), "/")
+	if len(rawSegs) == len(canSegs) && len(canSegs) >= 4 {
+		canSegs[3] = rawSegs[3]
+		return "/" + strings.Join(canSegs, "/")
+	}
+	return canonical
 }

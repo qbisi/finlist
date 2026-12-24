@@ -24,7 +24,28 @@ var (
 	ErrInvalidPath = errors.New("vfs: invalid path")
 	// ErrNoMount indicates no mount matches the requested path.
 	ErrNoMount = errors.New("vfs: no mount for path")
+	// ErrNotAuthenticated indicates an OAuth-backed mount has not been authorized yet.
+	ErrNotAuthenticated = errors.New("mount not authenticated: run finlist auth")
+	// ErrOAuthUnsupported indicates a mount does not support interactive OAuth token updates.
+	ErrOAuthUnsupported = errors.New("vfs: mount does not support OAuth token updates")
+	// ErrInvalidOAuthInput indicates missing or invalid OAuth token/code request inputs.
+	ErrInvalidOAuthInput = errors.New("vfs: invalid OAuth token input")
 )
+
+// MountStatus describes the public authorization state and non-secret metadata
+// of a configured VFS mount. ClientSecret, RefreshToken, and AccessToken are
+// intentionally excluded.
+type MountStatus struct {
+	Name         string `json:"Name"`
+	MountPath    string `json:"MountPath"`
+	Type         string `json:"Type"`
+	Authorized   bool   `json:"Authorized"`
+	NeedsAuth    bool   `json:"NeedsAuth"`
+	ClientID     string `json:"ClientID,omitempty"`
+	Region       string `json:"Region,omitempty"`
+	IsSharePoint bool   `json:"IsSharePoint,omitempty"`
+	CloudType    string `json:"CloudType,omitempty"`
+}
 
 // IsNotFound reports whether err represents a missing VFS object.
 func IsNotFound(err error) bool {
@@ -93,6 +114,19 @@ type Driver interface {
 	List(ctx context.Context, relPath string) ([]Obj, error)
 	Get(ctx context.Context, relPath string) (Obj, error)
 	Link(ctx context.Context, obj Obj) (*Link, error)
+}
+
+// AuthStatusProvider is optionally implemented by drivers that report runtime authorization state.
+type AuthStatusProvider interface {
+	AuthStatus() MountStatus
+}
+
+// OAuthMountDriver is implemented by OAuth-backed drivers supporting runtime token updates
+// and server-side authorization code exchange.
+type OAuthMountDriver interface {
+	AuthStatusProvider
+	SetToken(ctx context.Context, refreshToken, accessToken string, expiresAt time.Time) error
+	ExchangeAuthCode(ctx context.Context, code, redirectURI, codeVerifier string) error
 }
 
 // TokenStore decouples OAuth token persistence (e.g. SQLite oauth_tokens table) from VFS drivers.

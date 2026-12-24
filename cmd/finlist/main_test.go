@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -13,14 +14,17 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/qbisi/finlist/internal/config"
+	"github.com/qbisi/finlist/internal/vfs"
 )
 
 func requireFFmpeg(t *testing.T) {
@@ -339,7 +343,7 @@ libraries:
 	if err := json.Unmarshal(raw, &sysInfo); err != nil {
 		t.Fatalf("decode System/Info/Public: %v", err)
 	}
-	if sysInfo.Version != "10.11.0" || sysInfo.ServerName != "finlist-e2e" || len(sysInfo.Id) != 32 {
+	if sysInfo.Version != "10.11.11" || sysInfo.ServerName != "finlist-e2e" || len(sysInfo.Id) != 32 {
 		t.Fatalf("unexpected System/Info/Public: %+v", sysInfo)
 	}
 
@@ -368,24 +372,60 @@ libraries:
 	}
 	token := authResp.AccessToken
 
-	// Step 3: Trigger manual scan via POST /api/finlist/scan
+	// Step 3a: Trigger manual scan via default async POST /api/finlist/scan -> 202 Accepted
 	resp, raw = doJSON(http.MethodPost, "/api/finlist/scan", token, nil, nil)
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST /api/finlist/scan: status %d body=%s", resp.StatusCode, raw)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/finlist/scan (default async): expected 202, got status %d body=%s", resp.StatusCode, raw)
 	}
-	var scanResp struct {
+	var asyncScanResp struct {
 		Status string `json:"status"`
-		Scan   struct {
-			ScannedFiles int      `json:"scanned_files"`
-			Added        int      `json:"added"`
-			Errors       []string `json:"errors"`
-		} `json:"scan"`
 	}
-	if err := json.Unmarshal(raw, &scanResp); err != nil {
-		t.Fatalf("decode scan response: %v", err)
+	if err := json.Unmarshal(raw, &asyncScanResp); err != nil || asyncScanResp.Status != "started" {
+		t.Fatalf("unexpected async scan response: %s (err=%v)", raw, err)
 	}
-	if scanResp.Scan.ScannedFiles != 3 || scanResp.Scan.Added != 3 || len(scanResp.Scan.Errors) != 0 {
-		t.Fatalf("unexpected scan summary: %+v (raw=%s)", scanResp, raw)
+
+	// Poll GET /api/finlist/scan/status until async scan finishes.
+	type scanStatusDTO struct {
+		Running      bool      `json:"running"`
+		FinishedAt   time.Time `json:"finished_at"`
+		ScannedFiles int       `json:"scanned_files"`
+		Added        int       `json:"added"`
+		Skipped      int       `json:"skipped"`
+		Errors       []string  `json:"errors"`
+	}
+	var asyncStatus scanStatusDTO
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		stResp, stRaw := doJSON(http.MethodGet, "/api/finlist/scan/status", token, nil, nil)
+		if stResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/finlist/scan/status: status %d body=%s", stResp.StatusCode, stRaw)
+		}
+		if err := json.Unmarshal(stRaw, &asyncStatus); err != nil {
+			t.Fatalf("decode scan status: %v", err)
+		}
+		if !asyncStatus.Running && !asyncStatus.FinishedAt.IsZero() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if asyncStatus.Running || asyncStatus.FinishedAt.IsZero() || asyncStatus.ScannedFiles != 3 || asyncStatus.Added != 3 || len(asyncStatus.Errors) != 0 {
+		t.Fatalf("unexpected async scan summary: %+v", asyncStatus)
+	}
+
+	// Step 3b: Trigger explicit synchronous incremental rescan via POST /api/finlist/scan?sync=true -> 200 OK
+	resp, raw = doJSON(http.MethodPost, "/api/finlist/scan?sync=true", token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/finlist/scan?sync=true: expected 200, got status %d body=%s", resp.StatusCode, raw)
+	}
+	var syncScanResp struct {
+		Status string        `json:"status"`
+		Scan   scanStatusDTO `json:"scan"`
+	}
+	if err := json.Unmarshal(raw, &syncScanResp); err != nil {
+		t.Fatalf("decode sync scan response: %v", err)
+	}
+	if syncScanResp.Status != "completed" || syncScanResp.Scan.ScannedFiles != 3 || syncScanResp.Scan.Skipped != 3 || syncScanResp.Scan.Added != 0 || len(syncScanResp.Scan.Errors) != 0 {
+		t.Fatalf("unexpected sync scan summary: %+v (raw=%s)", syncScanResp, raw)
 	}
 
 	// Step 4: GET /UserViews
@@ -629,7 +669,12 @@ libraries:
 
 func TestUnixSocketListener(t *testing.T) {
 	tmpDir := t.TempDir()
-	sockPath := filepath.Join(tmpDir, "run", "finlist.sock")
+	sockDir, err := os.MkdirTemp("", "fls-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp sock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "finlist.sock")
 
 	// Pre-create a stale file to verify listenAddress removes it before binding.
 	writeFile(t, sockPath, []byte("stale"))
@@ -669,8 +714,13 @@ auth:
 	}
 
 	var pingBody string
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case serveErr := <-errCh:
+			t.Fatalf("serveWithContext exited before ready: %v", serveErr)
+		default:
+		}
 		resp, err := unixClient.Get("http://unix/System/Ping")
 		if err == nil {
 			b, _ := io.ReadAll(resp.Body)
@@ -702,7 +752,7 @@ auth:
 		if err != nil {
 			t.Fatalf("serveWithContext returned error: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for unix socket server shutdown")
 	}
 
@@ -721,23 +771,33 @@ func TestCLIScanVersionAndExampleConfig(t *testing.T) {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 
-	// 2. config.example.yaml validates cleanly with env vars set
+	// 2. config.example.yaml validates cleanly with only static OAuth env vars (no refresh_token)
 	t.Setenv("FINLIST_PASSWORD", "test-pass")
 	t.Setenv("TMDB_API_KEY", "test-tmdb")
 	t.Setenv("ONEDRIVE_CLIENT_ID", "od-cid")
 	t.Setenv("ONEDRIVE_CLIENT_SECRET", "")
-	t.Setenv("ONEDRIVE_REFRESH_TOKEN", "od-rt")
 	t.Setenv("GDRIVE_CLIENT_ID", "gd-cid")
 	t.Setenv("GDRIVE_CLIENT_SECRET", "gd-sec")
-	t.Setenv("GDRIVE_REFRESH_TOKEN", "gd-rt")
 
 	examplePath := filepath.Join("..", "..", "config.example.yaml")
 	exampleCfg, err := config.Load(examplePath)
 	if err != nil {
 		t.Fatalf("load config.example.yaml: %v", err)
 	}
-	if len(exampleCfg.Mounts) < 4 || len(exampleCfg.Libraries) != 2 {
+	if len(exampleCfg.Mounts) < 5 || len(exampleCfg.Libraries) != 2 {
 		t.Fatalf("unexpected example config mounts=%d libraries=%d", len(exampleCfg.Mounts), len(exampleCfg.Libraries))
+	}
+	found189PC := false
+	for _, m := range exampleCfg.Mounts {
+		if m.Type == "189pc" {
+			found189PC = true
+		}
+		if (m.Type == "onedrive" || m.Type == "gdrive" || m.Type == "189pc") && m.RefreshToken != "" {
+			t.Fatalf("expected config.example.yaml mount %q to omit refresh_token, got %q", m.Name, m.RefreshToken)
+		}
+	}
+	if !found189PC {
+		t.Fatalf("expected config.example.yaml to include a 189pc mount")
 	}
 
 	// 3. scan subcommand (all + targeted library by name)
@@ -776,5 +836,811 @@ libraries:
 	summary := out.String()
 	if !strings.Contains(summary, "ScannedFiles: 1") || !strings.Contains(summary, "Added:        1") {
 		t.Fatalf("unexpected scan CLI output:\n%s", summary)
+	}
+}
+
+func TestAuthInteractiveTCPAndUnixSocket(t *testing.T) {
+	// Mock Microsoft OAuth + Graph API for OneDrive.
+	odSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/common/oauth2/v2.0/devicecode":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("client_id") != "od-test-client" {
+				http.Error(w, "unexpected client_id", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-code-123",
+				"user_code":        "ABCD-1234",
+				"verification_uri": "https://microsoft.com/devicelogin",
+				"expires_in":       60,
+				"interval":         1,
+				"message":          "Visit https://microsoft.com/devicelogin and enter ABCD-1234",
+			})
+		case "/common/oauth2/v2.0/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			switch r.FormValue("grant_type") {
+			case "urn:ietf:params:oauth:grant-type:device_code":
+				if r.FormValue("device_code") != "dev-code-123" {
+					http.Error(w, "bad device_code", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "od-live-access-token",
+					"refresh_token": "od-live-refresh-token",
+					"expires_in":    3600,
+				})
+			case "refresh_token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "od-refreshed-access-token",
+					"refresh_token": "od-refreshed-refresh-token",
+					"expires_in":    3600,
+				})
+			default:
+				http.Error(w, "unsupported grant_type", http.StatusBadRequest)
+			}
+		case "/v1.0/me/drive/root:/Media:/children", "/v1.0/me/drive/root/children":
+			if r.Header.Get("Authorization") != "Bearer od-live-access-token" &&
+				r.Header.Get("Authorization") != "Bearer od-refreshed-access-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{
+						"id":                   "od-item-1",
+						"name":                 "OneDriveMovie.mp4",
+						"size":                 1024,
+						"lastModifiedDateTime": "2026-01-01T00:00:00Z",
+						"eTag":                 "etag-od-1",
+						"file":                 map[string]any{"mimeType": "video/mp4"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer odSrv.Close()
+
+	// Mock Google OAuth token endpoint + Drive v3 API.
+	var gdMu sync.Mutex
+	var lastGDExchangeCode, lastGDExchangeRedirect, lastGDExchangeSecret string
+	gdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/oauth2/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("grant_type") == "authorization_code" {
+				gdMu.Lock()
+				lastGDExchangeCode = r.FormValue("code")
+				lastGDExchangeRedirect = r.FormValue("redirect_uri")
+				lastGDExchangeSecret = r.FormValue("client_secret")
+				gdMu.Unlock()
+				if r.FormValue("client_id") != "gd-test-client" || r.FormValue("client_secret") != "gd-top-secret" {
+					http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "gd-live-access-token",
+					"refresh_token": "gd-live-refresh-token",
+					"expires_in":    3600,
+				})
+				return
+			}
+			if r.FormValue("grant_type") == "refresh_token" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":   "Bearer",
+					"access_token": "gd-live-access-token",
+					"expires_in":   3600,
+				})
+				return
+			}
+			http.Error(w, "unsupported grant_type", http.StatusBadRequest)
+		case "/drive/v3/files":
+			if r.Header.Get("Authorization") != "Bearer gd-live-access-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{
+					{
+						"id":           "gd-file-1",
+						"name":         "GDriveShow.mkv",
+						"mimeType":     "video/x-matroska",
+						"size":         "2048",
+						"modifiedTime": "2026-01-02T00:00:00Z",
+						"md5Checksum":  "deadbeef",
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gdSrv.Close()
+
+	vfsOpts := []vfs.Option{
+		vfs.WithOneDriveOptions(
+			vfs.WithOneDriveEndpoints(odSrv.URL, odSrv.URL),
+			vfs.WithOneDriveHTTPClient(odSrv.Client()),
+		),
+		vfs.WithGDriveOptions(
+			vfs.WithGDriveEndpoints(gdSrv.URL+"/oauth2/token", gdSrv.URL+"/drive/v3"),
+			vfs.WithGDriveHTTPClient(gdSrv.Client()),
+		),
+	}
+
+	t.Run("TCP_InteractiveOneDriveAndDesktopGDrive", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfgYAML := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  server_name: "finlist-auth-tcp"
+  data_dir: %q
+  cache_dir: %q
+  log_level: "error"
+auth:
+  username: "admin"
+  password: "secret-password"
+mounts:
+  - name: "onedrive-personal"
+    mount_path: "/od"
+    type: "onedrive"
+    region: "global"
+    client_id: "od-test-client"
+    root_path: "/Media"
+  - name: "gdrive-main"
+    mount_path: "/gd"
+    type: "gdrive"
+    client_id: "gd-test-client"
+    client_secret: "gd-top-secret"
+    root_folder_id: "root"
+`, filepath.Join(tmpDir, "data"), filepath.Join(tmpDir, "cache"))
+
+		cfg, err := config.Parse([]byte(cfgYAML))
+		if err != nil {
+			t.Fatalf("parse config without refresh_token: %v", err)
+		}
+
+		ctx := context.Background()
+		app, err := buildAppWithVFSOptions(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), vfsOpts...)
+		if err != nil {
+			t.Fatalf("buildAppWithVFSOptions: %v", err)
+		}
+		defer func() { _ = app.Close() }()
+
+		// Both mounts start cleanly in unauthorized state.
+		if _, err := app.vfs.List(ctx, "/od"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+			t.Fatalf("expected ErrNotAuthenticated on /od before auth, got %v", err)
+		}
+		if _, err := app.vfs.List(ctx, "/gd"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+			t.Fatalf("expected ErrNotAuthenticated on /gd before auth, got %v", err)
+		}
+
+		ts := httptest.NewServer(app.server)
+		defer ts.Close()
+
+		// 1. Interactive menu + username/password login -> pick mount 2 (sorted: gdrive-main=1, onedrive-personal=2).
+		var stdout, stderr bytes.Buffer
+		stdin := strings.NewReader("admin\nsecret-password\nonedrive-personal\n")
+		err = runAuthWithHooks(
+			[]string{"--server", ts.URL},
+			stdin,
+			&stdout,
+			&stderr,
+			authHooks{
+				oneDriveOAuthBaseURL: odSrv.URL,
+				oneDriveHTTPClient:   odSrv.Client(),
+				disableBrowserOpen:   true,
+			},
+		)
+		if err != nil {
+			t.Fatalf("interactive onedrive auth over TCP failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		}
+		outStr := stdout.String()
+		if !strings.Contains(outStr, "[needs auth]") || !strings.Contains(outStr, "ABCD-1234") || !strings.Contains(outStr, `Success: mount "onedrive-personal"`) {
+			t.Fatalf("unexpected interactive OneDrive stdout:\n%s", outStr)
+		}
+		if strings.Contains(outStr, "od-live-refresh-token") || strings.Contains(outStr, "od-live-access-token") {
+			t.Fatalf("CLI output must not print raw OAuth tokens:\n%s", outStr)
+		}
+
+		// Hot activation check: /od lists files immediately without restart!
+		odObjs, err := app.vfs.List(ctx, "/od")
+		if err != nil {
+			t.Fatalf("expected /od to be hot-activated, got err=%v", err)
+		}
+		if len(odObjs) != 1 || odObjs[0].Name != "OneDriveMovie.mp4" {
+			t.Fatalf("unexpected /od listing after auth: %+v", odObjs)
+		}
+
+		// 2. Desktop local callback flow for Google Drive using --mount and existing --token.
+		apiClient, err := newFinlistAPIClient(ts.URL)
+		if err != nil {
+			t.Fatalf("newFinlistAPIClient: %v", err)
+		}
+		existingToken, err := apiClient.authenticate(ctx, "admin", "secret-password")
+		if err != nil {
+			t.Fatalf("pre-authenticate admin token: %v", err)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		callbackErrCh := make(chan error, 1)
+		err = runAuthWithHooks(
+			[]string{"--server", ts.URL, "--mount", "gdrive-main", "--token", existingToken},
+			strings.NewReader("\n"), // accept default [Y/n] auto-config desktop callback mode
+			&stdout,
+			&stderr,
+			authHooks{
+				callbackPort:       -1, // ephemeral localhost port to avoid conflicts
+				disableBrowserOpen: true,
+				onGDriveAuthURL: func(authURL string) {
+					go func() {
+						u, parseErr := url.Parse(authURL)
+						if parseErr != nil {
+							callbackErrCh <- parseErr
+							return
+						}
+						q := u.Query()
+						cbURL := q.Get("redirect_uri") + "?code=desktop-gd-code&state=" + url.QueryEscape(q.Get("state"))
+						resp, getErr := http.Get(cbURL)
+						if getErr != nil {
+							callbackErrCh <- getErr
+							return
+						}
+						_ = resp.Body.Close()
+						if resp.StatusCode != http.StatusOK {
+							callbackErrCh <- fmt.Errorf("callback status %d", resp.StatusCode)
+							return
+						}
+						callbackErrCh <- nil
+					}()
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("desktop gdrive auth over TCP failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		}
+		if cbErr := <-callbackErrCh; cbErr != nil {
+			t.Fatalf("simulated browser callback failed: %v", cbErr)
+		}
+		gdMu.Lock()
+		gotCode, gotSecret, gotRedirect := lastGDExchangeCode, lastGDExchangeSecret, lastGDExchangeRedirect
+		gdMu.Unlock()
+		if gotCode != "desktop-gd-code" || gotSecret != "gd-top-secret" || !strings.HasPrefix(gotRedirect, "http://127.0.0.1:") {
+			t.Fatalf("unexpected server-side GDrive code exchange: code=%q secret=%q redirect=%q", gotCode, gotSecret, gotRedirect)
+		}
+
+		// Hot activation check: /gd lists files immediately without restart!
+		gdObjs, err := app.vfs.List(ctx, "/gd")
+		if err != nil {
+			t.Fatalf("expected /gd to be hot-activated, got err=%v", err)
+		}
+		if len(gdObjs) != 1 || gdObjs[0].Name != "GDriveShow.mkv" {
+			t.Fatalf("unexpected /gd listing after auth: %+v", gdObjs)
+		}
+
+		// Verify existing --token was NOT logged out by the wizard.
+		apiClient.token = existingToken
+		mountsAfter, err := apiClient.listMounts(ctx)
+		if err != nil {
+			t.Fatalf("existing --token should remain valid after wizard: %v", err)
+		}
+		for _, m := range mountsAfter {
+			if (m.Type == "onedrive" || m.Type == "gdrive") && (!m.Authorized || m.NeedsAuth) {
+				t.Fatalf("expected mount %q to be authorized, got %+v", m.Name, m)
+			}
+		}
+	})
+
+	t.Run("UnixSocket_ConfigHintsAndHeadlessGDrive", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sockDir, err := os.MkdirTemp("", "fls-*")
+		if err != nil {
+			t.Fatalf("mkdirtemp sock: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "finlist.sock")
+		cfgPath := filepath.Join(tmpDir, "config.yaml")
+
+		// Write config with ${ENV_VAR} placeholders for mount secrets (NixOS sops-nix style).
+		cfgYAML := fmt.Sprintf(`
+server:
+  listen: "unix://%s"
+  server_name: "finlist-auth-unix"
+  data_dir: %q
+  cache_dir: %q
+  log_level: "error"
+auth:
+  username: "opsadmin"
+  password: "${TEST_UNIX_PW}"
+mounts:
+  - name: "gdrive-nix"
+    mount_path: "/gd"
+    type: "gdrive"
+    client_id: "${TEST_UNIX_GD_CID}"
+    client_secret: "${TEST_UNIX_GD_SEC}"
+    root_folder_id: "root"
+`, sockPath, filepath.Join(tmpDir, "data"), filepath.Join(tmpDir, "cache"))
+		writeFile(t, cfgPath, []byte(cfgYAML))
+
+		// Load full config with secrets for the running server process.
+		t.Setenv("TEST_UNIX_PW", "ops-secret-pw")
+		t.Setenv("TEST_UNIX_GD_CID", "gd-test-client")
+		t.Setenv("TEST_UNIX_GD_SEC", "gd-top-secret")
+		serverCfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatalf("load server config: %v", err)
+		}
+
+		// Clear secret env vars to verify `finlist auth -config` works from an unprivileged shell without EnvironmentFile!
+		t.Setenv("TEST_UNIX_PW", "")
+		t.Setenv("TEST_UNIX_GD_CID", "")
+		t.Setenv("TEST_UNIX_GD_SEC", "")
+
+		srvCtx, cancelSrv := context.WithCancel(context.Background())
+		defer cancelSrv()
+		srvErrCh := make(chan error, 1)
+		go func() {
+			srvErrCh <- serveWithVFSOptions(srvCtx, serverCfg, slog.New(slog.NewTextHandler(io.Discard, nil)), vfsOpts...)
+		}()
+
+		// Wait until Unix socket accepts connections.
+		unixAPI, err := newFinlistAPIClient("unix://" + sockPath)
+		if err != nil {
+			t.Fatalf("newFinlistAPIClient unix: %v", err)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		ready := false
+		for time.Now().Before(deadline) {
+			select {
+			case serveErr := <-srvErrCh:
+				t.Fatalf("unix socket server exited before ready: %v", serveErr)
+			default:
+			}
+			resp, pingErr := unixAPI.httpClient.Get(unixAPI.baseURL + "/System/Ping")
+			if pingErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !ready {
+			t.Fatalf("unix socket server did not become ready at %s", sockPath)
+		}
+
+		// Pipe password, menu selection "1", and dynamically pasted redirect URL with real state.
+		pipeR, pipeW := io.Pipe()
+		t.Cleanup(func() {
+			_ = pipeR.Close()
+			_ = pipeW.Close()
+		})
+		go func() {
+			_, _ = io.WriteString(pipeW, "ops-secret-pw\n1\n")
+		}()
+
+		var stdout, stderr bytes.Buffer
+		err = runAuthWithHooks(
+			[]string{"-config", cfgPath, "--headless"},
+			pipeR,
+			&stdout,
+			&stderr,
+			authHooks{
+				disableBrowserOpen: true,
+				onGDriveAuthURL: func(authURL string) {
+					go func() {
+						u, _ := url.Parse(authURL)
+						st := u.Query().Get("state")
+						pasted := fmt.Sprintf("%s?code=headless-unix-code&state=%s\n", defaultHeadlessGDriveRedirectURI, url.QueryEscape(st))
+						_, _ = io.WriteString(pipeW, pasted)
+						_ = pipeW.Close()
+					}()
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("headless gdrive auth over unix socket failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		}
+		gdMu.Lock()
+		gotCode, gotRedirect, gotSecret := lastGDExchangeCode, lastGDExchangeRedirect, lastGDExchangeSecret
+		gdMu.Unlock()
+		if gotCode != "headless-unix-code" || gotRedirect != defaultHeadlessGDriveRedirectURI || gotSecret != "gd-top-secret" {
+			t.Fatalf("unexpected headless exchange: code=%q redirect=%q secret=%q", gotCode, gotRedirect, gotSecret)
+		}
+
+		// Verify GET /api/finlist/mounts over Unix socket shows authorized=true and leaks zero secrets.
+		tok, err := unixAPI.authenticate(context.Background(), "opsadmin", "ops-secret-pw")
+		if err != nil {
+			t.Fatalf("unix authenticate: %v", err)
+		}
+		req, _ := http.NewRequest(http.MethodGet, unixAPI.baseURL+"/api/finlist/mounts", nil)
+		req.Header.Set("X-Emby-Token", tok)
+		resp, err := unixAPI.httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/finlist/mounts over unix: %v", err)
+		}
+		rawMounts, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/finlist/mounts status=%d body=%s", resp.StatusCode, rawMounts)
+		}
+		if strings.Contains(string(rawMounts), "gd-top-secret") || strings.Contains(string(rawMounts), "gd-live-refresh-token") || strings.Contains(string(rawMounts), "gd-live-access-token") {
+			t.Fatalf("GET /api/finlist/mounts leaked secret material: %s", rawMounts)
+		}
+		var parsed finlistMountsResponse
+		if err := json.Unmarshal(rawMounts, &parsed); err != nil {
+			t.Fatalf("decode mounts: %v", err)
+		}
+		if len(parsed.Mounts) != 1 || parsed.Mounts[0].Name != "gdrive-nix" || !parsed.Mounts[0].Authorized || parsed.Mounts[0].NeedsAuth {
+			t.Fatalf("unexpected mount status after headless unix auth: %+v", parsed.Mounts)
+		}
+
+		cancelSrv()
+		select {
+		case err := <-srvErrCh:
+			if err != nil {
+				t.Fatalf("unix server shutdown error: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for unix server shutdown")
+		}
+	})
+}
+
+func TestAuthInteractive189PC(t *testing.T) {
+	var qrMu sync.Mutex
+	qrPollCount := 0
+
+	c189Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/portal/unifyLoginForPC.action":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<script>var lt = "lt-e2e-189", paramId = "param-e2e-189", reqId = "req-e2e-189";</script>`)
+
+		case "/api/logbox/oauth2/getUUID.do":
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"uuid":       "qr-scan-uuid-189",
+				"encodeuuid": "enc-uuid-189",
+				"encryuuid":  "cry-uuid-189",
+			})
+
+		case "/api/logbox/oauth2/qrcodeLoginState.do":
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			qrMu.Lock()
+			qrPollCount++
+			step := qrPollCount
+			qrMu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			switch step {
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": -106, "msg": "waiting"})
+			case 2:
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": -11002, "msg": "scanned"})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status":      0,
+					"redirectUrl": "https://m.cloud.189.cn/callback?ticket=qr-ok-189",
+				})
+			}
+
+		case "/api/oauth2/refreshToken.do":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("refreshToken") != "pasted-189-refresh-token" {
+				http.Error(w, `{"res_code":401,"res_message":"invalid refreshToken"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"res_code":     0,
+				"accessToken":  "refreshed-family-access-token",
+				"refreshToken": "rotated-family-refresh-token",
+				"expiresIn":    7200,
+			})
+
+		case "/getSessionForPC.action":
+			w.Header().Set("Content-Type", "application/json")
+			q := r.URL.Query()
+			if q.Get("redirectURL") == "https://m.cloud.189.cn/callback?ticket=qr-ok-189" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"res_code":            0,
+					"loginName":           "13800138000",
+					"accessToken":         "qr-189-access-token",
+					"refreshToken":        "qr-189-refresh-token",
+					"expiresIn":           7200,
+					"sessionKey":          "sk-qr-189",
+					"sessionSecret":       "sec-qr-189-secret",
+					"familySessionKey":    "fsk-qr-189",
+					"familySessionSecret": "fsec-qr-189-secret",
+				})
+				return
+			}
+			switch q.Get("accessToken") {
+			case "qr-189-access-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"res_code":            0,
+					"loginName":           "13800138000",
+					"sessionKey":          "sk-qr-189",
+					"sessionSecret":       "sec-qr-189-secret",
+					"familySessionKey":    "fsk-qr-189",
+					"familySessionSecret": "fsec-qr-189-secret",
+				})
+			case "refreshed-family-access-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"res_code":            0,
+					"loginName":           "13800138000",
+					"sessionKey":          "sk-fam-189",
+					"sessionSecret":       "sec-fam-189-secret",
+					"familySessionKey":    "fsk-fam-189",
+					"familySessionSecret": "fsec-fam-189-secret",
+				})
+			default:
+				http.Error(w, `{"res_code":401,"res_message":"invalid accessToken"}`, http.StatusUnauthorized)
+			}
+
+		case "/listFiles.action":
+			if r.Header.Get("SessionKey") != "sk-qr-189" || r.Header.Get("Signature") == "" {
+				http.Error(w, `{"errorCode":"InvalidSessionKey","errorMsg":"bad session"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileListAO": map[string]any{
+					"count":      1,
+					"folderList": []any{},
+					"fileList": []map[string]any{
+						{
+							"id":         18901,
+							"name":       "TianyiMovie.mp4",
+							"size":       4096,
+							"md5":        "md5-tianyi-1",
+							"lastOpTime": "2026-02-01 10:00:00",
+						},
+					},
+				},
+			})
+
+		case "/family/manage/getFamilyList.action":
+			if r.Header.Get("SessionKey") != "fsk-fam-189" || r.Header.Get("Signature") == "" {
+				http.Error(w, `{"errorCode":"InvalidSessionKey","errorMsg":"bad family session"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"familyInfoResp": []map[string]any{
+					{"familyId": 9001, "remarkName": "MyFamily"},
+				},
+			})
+
+		case "/family/file/listFiles.action":
+			if r.Header.Get("SessionKey") != "fsk-fam-189" || r.Header.Get("Signature") == "" || r.URL.Query().Get("familyId") != "9001" {
+				http.Error(w, `{"errorCode":"InvalidSessionKey","errorMsg":"bad family list"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"fileListAO": map[string]any{
+					"count":      1,
+					"folderList": []any{},
+					"fileList": []map[string]any{
+						{
+							"id":         18902,
+							"name":       "FamilyEpisode.mkv",
+							"size":       8192,
+							"md5":        "md5-family-1",
+							"lastOpTime": "2026-02-02 11:00:00",
+						},
+					},
+				},
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer c189Srv.Close()
+
+	tmpDir := t.TempDir()
+	cfgYAML := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  server_name: "finlist-189pc-auth"
+  data_dir: %q
+  cache_dir: %q
+  log_level: "error"
+auth:
+  username: "admin"
+  password: "secret-password"
+mounts:
+  - name: "c189-personal"
+    mount_path: "/189"
+    type: "189pc"
+    cloud_type: "personal"
+  - name: "c189-family"
+    mount_path: "/189-family"
+    type: "189pc"
+    cloud_type: "family"
+`, filepath.Join(tmpDir, "data"), filepath.Join(tmpDir, "cache"))
+
+	cfg, err := config.Parse([]byte(cfgYAML))
+	if err != nil {
+		t.Fatalf("parse 189pc config without refresh_token: %v", err)
+	}
+
+	ctx := context.Background()
+	app, err := buildAppWithVFSOptions(
+		ctx,
+		cfg,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		vfs.WithCloud189Options(
+			vfs.WithCloud189Endpoints(c189Srv.URL, c189Srv.URL),
+			vfs.WithCloud189WebBaseURL(c189Srv.URL),
+			vfs.WithCloud189HTTPClient(c189Srv.Client()),
+		),
+	)
+	if err != nil {
+		t.Fatalf("buildAppWithVFSOptions: %v", err)
+	}
+	defer func() { _ = app.Close() }()
+
+	// Both 189pc mounts boot cleanly in unauthorized state.
+	if _, err := app.vfs.List(ctx, "/189"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+		t.Fatalf("expected ErrNotAuthenticated on /189 before auth, got %v", err)
+	}
+	if _, err := app.vfs.List(ctx, "/189-family"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+		t.Fatalf("expected ErrNotAuthenticated on /189-family before auth, got %v", err)
+	}
+
+	ts := httptest.NewServer(app.server)
+	defer ts.Close()
+
+	// 1. Interactive QR Code flow for c189-personal (menu selection by name + method "1").
+	var stdout, stderr bytes.Buffer
+	err = runAuthWithHooks(
+		[]string{"--server", ts.URL},
+		strings.NewReader("admin\nsecret-password\nc189-personal\n1\n"),
+		&stdout,
+		&stderr,
+		authHooks{
+			cloud189AuthBaseURL:  c189Srv.URL,
+			cloud189APIBaseURL:   c189Srv.URL,
+			cloud189WebBaseURL:   c189Srv.URL,
+			cloud189HTTPClient:   c189Srv.Client(),
+			cloud189PollInterval: 5 * time.Millisecond,
+			disableBrowserOpen:   true,
+		},
+	)
+	if err != nil {
+		t.Fatalf("interactive 189pc QR auth failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	outStr := stdout.String()
+	errStr := stderr.String()
+	if !strings.Contains(outStr, "(189pc/personal)") || !strings.Contains(outStr, "(189pc/family)") || !strings.Contains(outStr, "[needs auth]") {
+		t.Fatalf("expected 189pc personal/family menu entries in stdout:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "[1] QR Code login") || !strings.Contains(outStr, "[2] Paste existing refresh_token / access_token") {
+		t.Fatalf("expected 189pc login method prompt in stdout:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, `Success: mount "c189-personal"`) {
+		t.Fatalf("expected success message for c189-personal:\n%s", outStr)
+	}
+	if !strings.Contains(errStr, "/api/logbox/oauth2/image.do") || !strings.Contains(errStr, "qr-scan-uuid-189") || !strings.Contains(errStr, "QR code scanned!") {
+		t.Fatalf("expected QR image URL, scan link, and scanned notice on stderr:\n%s", errStr)
+	}
+	for _, secret := range []string{"qr-189-refresh-token", "qr-189-access-token"} {
+		if strings.Contains(outStr, secret) || strings.Contains(errStr, secret) {
+			t.Fatalf("CLI output must not leak raw 189pc token %q", secret)
+		}
+	}
+
+	// Verify immediate hot activation without restart on /189.
+	personalObjs, err := app.vfs.List(ctx, "/189")
+	if err != nil {
+		t.Fatalf("expected /189 to be hot-activated after QR auth, got err=%v", err)
+	}
+	if len(personalObjs) != 1 || personalObjs[0].Name != "TianyiMovie.mp4" {
+		t.Fatalf("unexpected /189 listing after QR auth: %+v", personalObjs)
+	}
+
+	// 2. Interactive paste-token fallback for c189-family (method "2", refresh_token only).
+	stdout.Reset()
+	stderr.Reset()
+	err = runAuthWithHooks(
+		[]string{"--server", ts.URL},
+		strings.NewReader("admin\nsecret-password\nc189-family\n2\npasted-189-refresh-token\n\n"),
+		&stdout,
+		&stderr,
+		authHooks{disableBrowserOpen: true},
+	)
+	if err != nil {
+		t.Fatalf("interactive 189pc paste-token auth failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	outStr = stdout.String()
+	errStr = stderr.String()
+	if !strings.Contains(outStr, "[authorized]") || !strings.Contains(outStr, `Success: mount "c189-family"`) {
+		t.Fatalf("expected authorized personal mount and success for c189-family:\n%s", outStr)
+	}
+	for _, secret := range []string{"pasted-189-refresh-token", "refreshed-family-access-token", "rotated-family-refresh-token"} {
+		if strings.Contains(outStr, secret) || strings.Contains(errStr, secret) {
+			t.Fatalf("CLI output must not leak pasted/rotated 189pc token %q", secret)
+		}
+	}
+
+	// Verify immediate hot activation without restart on /189-family (including refresh + auto familyId).
+	familyObjs, err := app.vfs.List(ctx, "/189-family")
+	if err != nil {
+		t.Fatalf("expected /189-family to be hot-activated after paste-token auth, got err=%v", err)
+	}
+	if len(familyObjs) != 1 || familyObjs[0].Name != "FamilyEpisode.mkv" {
+		t.Fatalf("unexpected /189-family listing after paste-token auth: %+v", familyObjs)
+	}
+
+	// Verify GET /api/finlist/mounts reports both mounts authorized and leaks zero secrets.
+	apiClient, err := newFinlistAPIClient(ts.URL)
+	if err != nil {
+		t.Fatalf("newFinlistAPIClient: %v", err)
+	}
+	adminTok, err := apiClient.authenticate(ctx, "admin", "secret-password")
+	if err != nil {
+		t.Fatalf("authenticate admin: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/finlist/mounts", nil)
+	req.Header.Set("X-Emby-Token", adminTok)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/finlist/mounts: %v", err)
+	}
+	rawMounts, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/finlist/mounts status=%d body=%s", resp.StatusCode, rawMounts)
+	}
+	for _, secret := range []string{"qr-189-refresh-token", "qr-189-access-token", "pasted-189-refresh-token", "rotated-family-refresh-token", "refreshed-family-access-token"} {
+		if strings.Contains(string(rawMounts), secret) {
+			t.Fatalf("GET /api/finlist/mounts leaked secret %q: %s", secret, rawMounts)
+		}
+	}
+	var parsed finlistMountsResponse
+	if err := json.Unmarshal(rawMounts, &parsed); err != nil {
+		t.Fatalf("decode mounts: %v", err)
+	}
+	if len(parsed.Mounts) != 2 {
+		t.Fatalf("expected 2 189pc mounts, got %+v", parsed.Mounts)
+	}
+	for _, m := range parsed.Mounts {
+		if m.Type != "189pc" || !m.Authorized || m.NeedsAuth || (m.CloudType != "personal" && m.CloudType != "family") {
+			t.Fatalf("unexpected 189pc mount status: %+v", m)
+		}
 	}
 }

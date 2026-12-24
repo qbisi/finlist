@@ -49,7 +49,7 @@ type TMDBConfig struct {
 type MountConfig struct {
 	Name      string        `yaml:"name"`
 	MountPath string        `yaml:"mount_path"`
-	Type      string        `yaml:"type"` // onedrive | gdrive | alias | local
+	Type      string        `yaml:"type"` // onedrive | gdrive | 189pc | alias | local
 	CacheTTL  time.Duration `yaml:"cache_ttl"`
 	LinkTTL   time.Duration `yaml:"link_ttl"`
 	Proxy     bool          `yaml:"proxy"`
@@ -66,9 +66,13 @@ type MountConfig struct {
 	SiteID       string `yaml:"site_id"`
 	CustomHost   string `yaml:"custom_host"`
 
-	// Google Drive
+	// Google Drive & Tianyi Cloud Drive (189pc)
 	RootFolderID       string `yaml:"root_folder_id"`
 	ServiceAccountFile string `yaml:"service_account_file"`
+
+	// Tianyi Cloud Drive (189pc)
+	CloudType string `yaml:"cloud_type"` // personal (default) | family
+	FamilyID  string `yaml:"family_id"`  // optional; auto-resolved if cloud_type == "family" and empty
 
 	// Alias
 	Targets []string `yaml:"targets"`
@@ -158,9 +162,12 @@ func (c *Config) applyDefaults() {
 			m.CacheTTL = 5 * time.Minute
 		}
 		if m.LinkTTL <= 0 {
-			if m.Type == "gdrive" {
+			switch m.Type {
+			case "gdrive":
 				m.LinkTTL = 45 * time.Minute
-			} else {
+			case "189pc":
+				m.LinkTTL = 10 * time.Minute
+			default:
 				m.LinkTTL = 35 * time.Minute
 			}
 		}
@@ -179,6 +186,19 @@ func (c *Config) applyDefaults() {
 			m.Proxy = true // Google Drive requires Authorization header on alt=media
 			if m.RootFolderID == "" {
 				m.RootFolderID = "root"
+			}
+		case "189pc":
+			m.CloudType = strings.ToLower(strings.TrimSpace(m.CloudType))
+			if m.CloudType == "" {
+				m.CloudType = "personal"
+			}
+			m.FamilyID = strings.TrimSpace(m.FamilyID)
+			m.RootFolderID = strings.TrimSpace(m.RootFolderID)
+			if m.CloudType == "personal" && m.RootFolderID == "" {
+				m.RootFolderID = "-11"
+			}
+			if m.CloudType == "family" && m.RootFolderID == "-11" {
+				m.RootFolderID = ""
 			}
 		case "alias":
 			if m.Policy == "" {
@@ -223,17 +243,18 @@ func (c *Config) Validate() error {
 			if m.ClientID == "" {
 				return fmt.Errorf("onedrive mount %q requires client_id", m.Name)
 			}
-			if m.RefreshToken == "" {
-				return fmt.Errorf("onedrive mount %q requires refresh_token", m.Name)
-			}
 			if m.IsSharePoint && m.SiteID == "" {
 				return fmt.Errorf("onedrive sharepoint mount %q requires site_id", m.Name)
 			}
 		case "gdrive":
 			if m.ServiceAccountFile == "" {
-				if m.ClientID == "" || m.ClientSecret == "" || m.RefreshToken == "" {
-					return fmt.Errorf("gdrive mount %q requires client_id, client_secret, and refresh_token (or service_account_file)", m.Name)
+				if m.ClientID == "" || m.ClientSecret == "" {
+					return fmt.Errorf("gdrive mount %q requires client_id and client_secret (or service_account_file)", m.Name)
 				}
+			}
+		case "189pc":
+			if m.CloudType != "personal" && m.CloudType != "family" {
+				return fmt.Errorf("189pc mount %q has unsupported cloud_type %q (must be personal or family)", m.Name, m.CloudType)
 			}
 		case "alias":
 			if len(m.Targets) == 0 {

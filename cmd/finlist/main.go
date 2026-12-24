@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -133,7 +131,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case "scan":
 		return runScan(args[1:], stdout, stderr)
 	case "auth":
-		return runAuth(args[1:], stdout, stderr)
+		return runAuth(args[1:], os.Stdin, stdout, stderr)
 	case "version", "-v", "--version":
 		return runVersion(stdout)
 	case "help", "-h", "--help":
@@ -154,7 +152,7 @@ Usage:
 Commands:
   serve     Start the HTTP/WebSocket media server (strictly manual scanning)
   scan      Run a one-shot manual incremental library scan
-  auth      Obtain OAuth refresh tokens for cloud mounts (onedrive | gdrive)
+  auth      Interactively authorize OAuth cloud mounts on a running finlist server
   version   Print build version information
 `)
 }
@@ -180,6 +178,10 @@ func newLogger(levelStr string, out io.Writer) *slog.Logger {
 }
 
 func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*finlistApp, error) {
+	return buildAppWithVFSOptions(ctx, cfg, logger)
+}
+
+func buildAppWithVFSOptions(ctx context.Context, cfg *config.Config, logger *slog.Logger, vfsOpts ...vfs.Option) (*finlistApp, error) {
 	if cfg == nil {
 		return nil, errors.New("config must not be nil")
 	}
@@ -208,7 +210,7 @@ func buildApp(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*fi
 	}
 
 	tokenStore := &dbTokenStore{store: store}
-	vfsMgr, err := vfs.New(cfg.Mounts, tokenStore)
+	vfsMgr, err := vfs.New(cfg.Mounts, tokenStore, vfsOpts...)
 	if err != nil {
 		cleanup()
 		return nil, fmt.Errorf("initialize vfs: %w", err)
@@ -330,7 +332,11 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 }
 
 func serveWithContext(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
-	app, err := buildApp(ctx, cfg, logger)
+	return serveWithVFSOptions(ctx, cfg, logger)
+}
+
+func serveWithVFSOptions(ctx context.Context, cfg *config.Config, logger *slog.Logger, vfsOpts ...vfs.Option) error {
+	app, err := buildAppWithVFSOptions(ctx, cfg, logger, vfsOpts...)
 	if err != nil {
 		return err
 	}
@@ -522,172 +528,4 @@ func printScanSummary(w io.Writer, st scanner.ScanStatus) {
 	for _, e := range st.Errors {
 		fmt.Fprintf(w, "    - %s\n", e)
 	}
-}
-
-func runAuth(args []string, stdout, stderr io.Writer) error {
-	if len(args) == 0 {
-		fmt.Fprintf(stderr, "Usage: finlist auth <onedrive|gdrive> [flags]\n")
-		return errors.New("missing auth provider (expected onedrive or gdrive)")
-	}
-
-	switch strings.ToLower(args[0]) {
-	case "onedrive":
-		return runAuthOneDrive(args[1:], stdout, stderr)
-	case "gdrive":
-		return runAuthGDrive(args[1:], stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "Usage: finlist auth <onedrive|gdrive> [flags]\n")
-		return fmt.Errorf("unsupported auth provider %q (expected onedrive or gdrive)", args[0])
-	}
-}
-
-func runAuthOneDrive(args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("auth onedrive", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
-	clientID := fs.String("client-id", "", "Microsoft Entra / Azure AD application client ID (required)")
-	clientSecret := fs.String("client-secret", "", "optional client secret (omit for public client / Device Code Flow)")
-	region := fs.String("region", "global", "OneDrive cloud region: global | cn | us | de")
-	useCallback := fs.Bool("callback", false, "use local HTTP callback with PKCE instead of Device Code Flow")
-	port := fs.Int("port", 0, "local callback port when --callback is enabled (0 = ephemeral)")
-	redirectURI := fs.String("redirect-uri", "", "optional redirect URI override when --callback is enabled")
-	isSharePoint := fs.Bool("sharepoint", false, "authorize for SharePoint document libraries")
-	siteURL := fs.String("site-url", "", "optional SharePoint site URL (e.g. https://tenant.sharepoint.com/sites/media) to resolve site_id")
-
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if strings.TrimSpace(*clientID) == "" {
-		return errors.New("auth onedrive: --client-id is required")
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	res, err := vfs.AuthOneDrive(ctx, vfs.OneDriveAuthOptions{
-		Region:       *region,
-		ClientID:     strings.TrimSpace(*clientID),
-		ClientSecret: strings.TrimSpace(*clientSecret),
-		UseCallback:  *useCallback,
-		Port:         *port,
-		RedirectURI:  strings.TrimSpace(*redirectURI),
-		Out:          stderr,
-	})
-	if err != nil {
-		return err
-	}
-
-	fmt.Fprintf(stdout, "\nOneDrive authorization succeeded.\n")
-	fmt.Fprintf(stdout, "refresh_token: %s\n", res.RefreshToken)
-
-	if strings.TrimSpace(*siteURL) != "" {
-		siteID, displayName, err := resolveSharePointSiteID(ctx, *region, res.AccessToken, *siteURL)
-		if err != nil {
-			fmt.Fprintf(stderr, "warning: failed to resolve SharePoint site_id for %q: %v\n", *siteURL, err)
-		} else {
-			fmt.Fprintf(stdout, "site_id:       %s", siteID)
-			if displayName != "" {
-				fmt.Fprintf(stdout, " (%s)", displayName)
-			}
-			fmt.Fprintln(stdout)
-		}
-	} else if *isSharePoint {
-		fmt.Fprintf(stdout, "tip: set is_sharepoint: true and site_id in config.yaml (or re-run with --site-url https://<tenant>.sharepoint.com/sites/<name> to look up site_id)\n")
-	}
-	return nil
-}
-
-func resolveSharePointSiteID(ctx context.Context, region, accessToken, rawSiteURL string) (string, string, error) {
-	graphBase := map[string]string{
-		"global": "https://graph.microsoft.com",
-		"cn":     "https://microsoftgraph.chinacloudapi.cn",
-		"us":     "https://graph.microsoft.us",
-		"de":     "https://graph.microsoft.de",
-	}[strings.ToLower(strings.TrimSpace(region))]
-	if graphBase == "" {
-		graphBase = "https://graph.microsoft.com"
-	}
-
-	rawSiteURL = strings.TrimSpace(rawSiteURL)
-	if !strings.Contains(rawSiteURL, "://") {
-		rawSiteURL = "https://" + rawSiteURL
-	}
-	u, err := url.Parse(rawSiteURL)
-	if err != nil || u.Host == "" {
-		return "", "", fmt.Errorf("invalid site URL %q", rawSiteURL)
-	}
-
-	sitePath := strings.TrimRight(u.Path, "/")
-	endpoint := fmt.Sprintf("%s/v1.0/sites/%s", graphBase, u.Host)
-	if sitePath != "" && sitePath != "/" {
-		endpoint = fmt.Sprintf("%s/v1.0/sites/%s:%s", graphBase, u.Host, sitePath)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", "", err
-	}
-	if resp.StatusCode >= 400 {
-		return "", "", fmt.Errorf("graph api HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var parsed struct {
-		ID          string `json:"id"`
-		DisplayName string `json:"displayName"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", "", err
-	}
-	if parsed.ID == "" {
-		return "", "", errors.New("empty site id returned by Graph API")
-	}
-	return parsed.ID, parsed.DisplayName, nil
-}
-
-func runAuthGDrive(args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("auth gdrive", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
-	clientID := fs.String("client-id", "", "Google Cloud OAuth2 client ID (required)")
-	clientSecret := fs.String("client-secret", "", "Google Cloud OAuth2 client secret (required)")
-	port := fs.Int("port", 0, "local callback port (0 = ephemeral)")
-	redirectURI := fs.String("redirect-uri", "", "optional redirect URI override (e.g. http://127.0.0.1:53682/callback)")
-
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if strings.TrimSpace(*clientID) == "" || strings.TrimSpace(*clientSecret) == "" {
-		return errors.New("auth gdrive: --client-id and --client-secret are required")
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	res, err := vfs.AuthGDrive(ctx, vfs.GDriveAuthOptions{
-		ClientID:     strings.TrimSpace(*clientID),
-		ClientSecret: strings.TrimSpace(*clientSecret),
-		Port:         *port,
-		RedirectURI:  strings.TrimSpace(*redirectURI),
-		Out:          stderr,
-	})
-	if err != nil {
-		return err
-	}
-
-	fmt.Fprintf(stdout, "\nGoogle Drive authorization succeeded.\n")
-	fmt.Fprintf(stdout, "refresh_token: %s\n", res.RefreshToken)
-	return nil
 }
