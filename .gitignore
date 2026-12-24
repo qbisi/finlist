@@ -1,0 +1,34 @@
+# Go
+/finlist
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+
+# Local runtime data & secrets
+config.local.yaml
+.env
+.env.*
+/data/
+/cache/
+*.db
+*.db-shm
+*.db-wal
+
+# Node / Web
+node_modules/
+dist/
+.vite/
+
+# Nix
+result
+result-*
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
