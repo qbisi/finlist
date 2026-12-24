@@ -1,0 +1,158 @@
+# finlist example configuration
+#
+# Secret interpolation:
+#   Any ${ENV_VAR} placeholder is expanded from process environment variables
+#   at startup (for example via systemd EnvironmentFile on NixOS).
+#
+# Read-only config & OAuth rotation (NixOS friendly):
+#   This file can live on a read-only filesystem (e.g. /nix/store). OneDrive
+#   rotates refresh_token on every refresh; finlist persists rotated tokens
+#   atomically into SQLite (<data_dir>/finlist.db -> oauth_tokens table),
+#   keyed by a hash of the initial refresh_token seed in this file.
+
+server:
+  # Listen address:
+  # - TCP: "127.0.0.1:8096" (default) or ":8096"
+  # - Unix domain socket: "unix:///run/finlist/finlist.sock" or "/run/finlist/finlist.sock"
+  #   (stale sockets are removed on start and shutdown; permissions are set to 0660)
+  listen: "127.0.0.1:8096"
+  # listen: "unix:///run/finlist/finlist.sock"
+
+  server_name: "finlist"
+  # Optional fixed 32-hex server ID; auto-generated and persisted in SQLite if empty.
+  server_id: ""
+
+  # Persistent SQLite database directory (<data_dir>/finlist.db).
+  data_dir: "./data"
+
+  # Local image cache directory (<cache_dir>/images/...).
+  cache_dir: "./cache"
+
+  # Optional built jellyfin-vue SPA directory served on the same port.
+  # Leave empty to serve API endpoints only.
+  web_dir: "./web/packages/frontend/dist"
+
+  # Path to ffprobe binary used during manual library scans.
+  ffprobe_path: "ffprobe"
+
+  # Enable Findroid / Jellyfin HTTP compatibility diagnostic logging
+  # (logs 4xx/5xx/unmatched routes with redacted tokens/passwords).
+  log_http_compat: false
+
+  # Log level: debug | info | warn | error
+  log_level: "info"
+
+auth:
+  username: "admin"
+  # Plaintext password (auto-hashed with bcrypt on startup) or pre-hashed bcrypt ($2a$/$2b$/$2y$).
+  # Recommended: inject via environment variable.
+  password: "${FINLIST_PASSWORD}"
+
+tmdb:
+  # TMDB API v3 key (optional; leave empty to rely on local .nfo files & filenames only).
+  api_key: "${TMDB_API_KEY}"
+  # Primary metadata language and automatic fallback when localized title/overview is empty.
+  language: "zh-CN"
+  fallback_language: "en-US"
+  # Optional API/image reverse-proxy overrides:
+  # base_url: "https://api.themoviedb.org/3"
+  # image_base_url: "https://image.tmdb.org/t/p"
+
+# Strictly read-only virtual filesystem mounts (finlist never writes/modifies/deletes cloud files).
+mounts:
+  # 1. OneDrive (Personal) — 302 Direct Play by default
+  # Obtain refresh_token once via:
+  #   finlist auth onedrive --client-id <CLIENT_ID>
+  # Runtime token refresh does NOT require redirect_uri.
+  - name: "onedrive-personal"
+    mount_path: "/od"
+    type: "onedrive"
+    region: "global" # global | cn | us | de
+    client_id: "${ONEDRIVE_CLIENT_ID}"
+    # client_secret is optional for public clients / Device Code Flow.
+    client_secret: "${ONEDRIVE_CLIENT_SECRET}"
+    refresh_token: "${ONEDRIVE_REFRESH_TOKEN}"
+    root_path: "/Media"
+    # Optional reverse proxy / Cloudflare Worker host to rewrite download URLs:
+    # custom_host: "https://od-proxy.example.com"
+    # Set proxy: true to stream through finlist instead of returning 302 redirects.
+    proxy: false
+    cache_ttl: "5m"
+    link_ttl: "35m"
+    qps: 4
+
+  # Optional SharePoint Document Library example:
+  # - name: "sharepoint-media"
+  #   mount_path: "/sp"
+  #   type: "onedrive"
+  #   region: "global"
+  #   is_sharepoint: true
+  #   site_id: "${SHAREPOINT_SITE_ID}"
+  #   client_id: "${ONEDRIVE_CLIENT_ID}"
+  #   client_secret: "${ONEDRIVE_CLIENT_SECRET}"
+  #   refresh_token: "${SHAREPOINT_REFRESH_TOKEN}"
+  #   root_path: "/Media"
+  #   cache_ttl: "5m"
+  #   link_ttl: "35m"
+  #   qps: 4
+
+  # 2. Google Drive — transparent HTTP Range proxy (proxy: true is enforced automatically)
+  # Obtain refresh_token once via:
+  #   finlist auth gdrive --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>
+  # Tip: In Google Cloud Console -> OAuth consent screen, click "Publish App" (In production)
+  # so refresh tokens do not expire after 7 days. No runtime redirect_uri is required.
+  - name: "gdrive-main"
+    mount_path: "/gd"
+    type: "gdrive"
+    client_id: "${GDRIVE_CLIENT_ID}"
+    client_secret: "${GDRIVE_CLIENT_SECRET}"
+    refresh_token: "${GDRIVE_REFRESH_TOKEN}"
+    # Alternatively, use a Service Account JSON file instead of OAuth credentials:
+    # service_account_file: "/run/secrets/gdrive-sa.json"
+    root_folder_id: "root"
+    cache_ttl: "5m"
+    link_ttl: "45m"
+    qps: 4
+
+  # 3. Alias (Virtual union / failover mount across multiple drives)
+  # Targets support "/real/path" or "displayName:/real/path".
+  # Policy: "first" (ordered failover, first source wins on duplicate names) or "random".
+  - name: "alias-movies"
+    mount_path: "/movies"
+    type: "alias"
+    policy: "first"
+    targets:
+      - "/od/Movies"
+      - "/gd/Movies"
+
+  - name: "alias-tv"
+    mount_path: "/tv"
+    type: "alias"
+    policy: "first"
+    targets:
+      - "/od/TV"
+      - "/gd/TV"
+
+  # 4. Local directory mount (strictly read-only; intended for local dev/testing)
+  # - name: "local-dev"
+  #   mount_path: "/local"
+  #   type: "local"
+  #   root_dir: "/srv/media"
+  #   cache_ttl: "1m"
+
+# Media libraries (Movies and TV Shows only; indexes .mp4/.m4v/.mkv/.webm).
+# Scanning is strictly MANUAL — finlist runs zero background scan timers.
+# Trigger scans via CLI (`finlist scan -config config.yaml`) or admin API (`POST /api/finlist/scan`).
+libraries:
+  - name: "Movies"
+    type: "movies"
+    paths:
+      - "/movies"
+    # Maximum concurrent probing/scraping workers per manual scan (default 2, capped 1..8).
+    scan_concurrency: 2
+
+  - name: "TV Shows"
+    type: "tvshows"
+    paths:
+      - "/tv"
+    scan_concurrency: 2

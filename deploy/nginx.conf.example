@@ -1,0 +1,97 @@
+# Production Nginx reverse proxy template for finlist
+#
+# Key requirements for Direct Play video streaming & Jellyfin 10.11 clients:
+# - proxy_buffering off & proxy_request_buffering off: prevents RAM spikes and
+#   HTTP 206 Range seek stalls when proxying Google Drive or local streams.
+# - HTTP Range / If-Range header passthrough.
+# - WebSocket Upgrade on /socket with long read timeout (3600s).
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+upstream finlist_backend {
+    # Recommended on NixOS / single-host deployments (finlist creates socket with 0660):
+    server unix:/run/finlist/finlist.sock fail_timeout=0;
+
+    # Alternative TCP loopback upstream:
+    # server 127.0.0.1:8096 fail_timeout=0;
+
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name media.example.com;
+
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name media.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/media.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/media.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    # finlist is strictly read-only against cloud storage; requests are small JSON/API payloads.
+    client_max_body_size 16m;
+
+    # Common reverse-proxy headers
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Protocol $scheme;
+    proxy_set_header X-Forwarded-Host  $http_host;
+
+    # Disable buffering globally so video Range streams and SSE/WS never stall or spill to disk.
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_max_temp_file_size 0;
+
+    # Long timeouts for Direct Play media streaming & WebSocket sessions.
+    proxy_connect_timeout 15s;
+    proxy_read_timeout    3600s;
+    proxy_send_timeout    3600s;
+
+    # Jellyfin WebSocket endpoint (/socket)
+    location = /socket {
+        proxy_pass http://finlist_backend;
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Direct Play video streams & downloads — explicit Range / If-Range passthrough
+    location ~* ^/(Videos|Items/[^/]+/Download) {
+        proxy_pass http://finlist_backend;
+        proxy_set_header Connection "";
+        proxy_set_header Range    $http_range;
+        proxy_set_header If-Range $http_if_range;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        add_header X-Accel-Buffering no;
+    }
+
+    # Jellyfin 10.11 API, subtitles, images, admin endpoints, and same-origin SPA
+    location / {
+        proxy_pass http://finlist_backend;
+        proxy_set_header Connection "";
+        proxy_set_header Range    $http_range;
+        proxy_set_header If-Range $http_if_range;
+    }
+}

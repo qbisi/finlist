@@ -1,0 +1,223 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Go 1.26)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Install ffmpeg / ffprobe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build static linux/amd64 binary
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          COMMIT="${GITHUB_SHA::7}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${BUILD_DATE}" \
+            -o dist/finlist ./cmd/finlist
+          ./dist/finlist version
+
+      - name: Upload backend binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: finlist-backend-linux-amd64
+          path: dist/finlist
+          retention-days: 14
+
+  frontend:
+    name: Frontend (jellyfin-vue)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.17.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Build frontend bundle
+        run: pnpm --dir web --filter @jellyfin-vue/frontend build
+
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: finlist-frontend-dist
+          path: web/packages/frontend/dist
+          retention-days: 14
+
+  package:
+    name: Package & Release
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download backend binary
+        uses: actions/download-artifact@v4
+        with:
+          name: finlist-backend-linux-amd64
+          path: bundle-in/bin
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: finlist-frontend-dist
+          path: bundle-in/web
+
+      - name: Assemble release tarball
+        run: |
+          mkdir -p release/finlist/web release/finlist/deploy
+          install -m 0755 bundle-in/bin/finlist release/finlist/finlist
+          cp -a bundle-in/web/. release/finlist/web/
+          cp config.example.yaml release/finlist/config.example.yaml
+          cp deploy/nginx.conf.example release/finlist/deploy/nginx.conf.example
+          tar -C release -czf finlist-linux-amd64.tar.gz finlist
+          sha256sum finlist-linux-amd64.tar.gz > finlist-linux-amd64.tar.gz.sha256
+          ls -lh finlist-linux-amd64.tar.gz finlist-linux-amd64.tar.gz.sha256
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: finlist-linux-amd64
+          path: |
+            finlist-linux-amd64.tar.gz
+            finlist-linux-amd64.tar.gz.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              finlist-linux-amd64.tar.gz \
+              finlist-linux-amd64.tar.gz.sha256 \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              finlist-linux-amd64.tar.gz \
+              finlist-linux-amd64.tar.gz.sha256 \
+              --title "finlist ${TAG}" \
+              --generate-notes
+          fi
+
+  # Optional Mode B automated deployment to a low-spec x86_64 NixOS server
+  # (uploads prebuilt binary + web bundle via restricted SSH Deploy Key; zero on-host builds).
+  # Enable by setting repository variable DEPLOY_ENABLED=true and configuring secrets:
+  #   DEPLOY_SSH_KEY, DEPLOY_HOST, DEPLOY_USER, DEPLOY_KNOWN_HOSTS (optional: DEPLOY_PORT, DEPLOY_DIR)
+  deploy:
+    name: Deploy to NixOS (Mode B)
+    needs: [package]
+    if: ${{ github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: finlist-linux-amd64
+          path: dist
+
+      - name: Deploy prebuilt bundle over SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/var/lib/finlist/release' }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEPLOY_SSH_KEY:-}" ]; then
+            echo "DEPLOY_SSH_KEY secret is not configured; skipping deployment."
+            exit 0
+          fi
+          if [ -z "${DEPLOY_HOST:-}" ] || [ -z "${DEPLOY_USER:-}" ]; then
+            echo "DEPLOY_HOST and DEPLOY_USER secrets must be set when DEPLOY_ENABLED=true." >&2
+            exit 1
+          fi
+
+          install -d -m 0700 "${HOME}/.ssh"
+          printf '%s\n' "${DEPLOY_SSH_KEY}" > "${HOME}/.ssh/deploy_key"
+          chmod 0600 "${HOME}/.ssh/deploy_key"
+
+          SSH_OPTS="-i ${HOME}/.ssh/deploy_key -p ${DEPLOY_PORT} -o BatchMode=yes"
+          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "${DEPLOY_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
+            chmod 0644 "${HOME}/.ssh/known_hosts"
+            SSH_OPTS="${SSH_OPTS} -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts"
+          else
+            SSH_OPTS="${SSH_OPTS} -o StrictHostKeyChecking=accept-new"
+          fi
+
+          STAGE_NAME="release-${GITHUB_SHA::12}"
+          scp -P "${DEPLOY_PORT}" -i "${HOME}/.ssh/deploy_key" -o BatchMode=yes \
+            $( [ -n "${DEPLOY_KNOWN_HOSTS:-}" ] && echo "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts" || echo "-o StrictHostKeyChecking=accept-new" ) \
+            dist/finlist-linux-amd64.tar.gz \
+            dist/finlist-linux-amd64.tar.gz.sha256 \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/"
+
+          ssh ${SSH_OPTS} "${DEPLOY_USER}@${DEPLOY_HOST}" bash -s -- "${DEPLOY_DIR}" "${STAGE_NAME}" <<'EOF'
+          set -euo pipefail
+          DEPLOY_DIR="$1"
+          STAGE_NAME="$2"
+          cd /tmp
+          sha256sum -c finlist-linux-amd64.tar.gz.sha256
+          mkdir -p "${DEPLOY_DIR}/releases/${STAGE_NAME}"
+          tar -xzf finlist-linux-amd64.tar.gz -C "${DEPLOY_DIR}/releases/${STAGE_NAME}" --strip-components=1
+          ln -sfn "${DEPLOY_DIR}/releases/${STAGE_NAME}" "${DEPLOY_DIR}/current"
+          rm -f /tmp/finlist-linux-amd64.tar.gz /tmp/finlist-linux-amd64.tar.gz.sha256
+          sudo systemctl restart finlist.service
+          EOF
