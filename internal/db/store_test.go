@@ -217,6 +217,32 @@ func TestOAuthTokenRotationStore(t *testing.T) {
 	if err != nil || got3.RefreshToken != "rotated-from-v2" {
 		t.Fatalf("LoadOAuthToken v2: %+v, %v", got3, err)
 	}
+
+	// Dynamic config (seedHash == ""): returns persisted row regardless of stored seed_hash.
+	gotDynamic, err := store.LoadOAuthToken(ctx, "od-main", "")
+	if err != nil || gotDynamic.RefreshToken != "rotated-from-v2" {
+		t.Fatalf("LoadOAuthToken with empty seedHash should return persisted row, got %+v err=%v", gotDynamic, err)
+	}
+
+	// Interactive API auth saves with seed_hash == ""; must take precedence even when config still provides a non-empty seedHash.
+	expInteractive := exp2.Add(2 * time.Hour)
+	if err := store.SaveOAuthToken(ctx, OAuthToken{
+		MountName:    "od-main",
+		SeedHash:     "",
+		RefreshToken: "interactive-refresh-token",
+		AccessToken:  "interactive-access-token",
+		ExpiresAt:    expInteractive,
+	}); err != nil {
+		t.Fatalf("SaveOAuthToken interactive: %v", err)
+	}
+	gotFromStaticSeed, err := store.LoadOAuthToken(ctx, "od-main", seed2)
+	if err != nil || gotFromStaticSeed.RefreshToken != "interactive-refresh-token" || gotFromStaticSeed.SeedHash != "" {
+		t.Fatalf("LoadOAuthToken with static seed should load interactive row (seed_hash==\"\"), got %+v err=%v", gotFromStaticSeed, err)
+	}
+	gotFromEmptySeed, err := store.LoadOAuthToken(ctx, "od-main", "")
+	if err != nil || gotFromEmptySeed.RefreshToken != "interactive-refresh-token" {
+		t.Fatalf("LoadOAuthToken with empty seed should load interactive row, got %+v err=%v", gotFromEmptySeed, err)
+	}
 }
 
 func TestLibrariesSyncAndPreserveItems(t *testing.T) {

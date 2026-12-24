@@ -240,6 +240,112 @@ func (v *VFS) Mounts() []config.MountConfig {
 	return out
 }
 
+func mountStatusForEntry(m *mountEntry) MountStatus {
+	if provider, ok := m.driver.(AuthStatusProvider); ok {
+		st := provider.AuthStatus()
+		if st.Name == "" {
+			st.Name = m.cfg.Name
+		}
+		if st.MountPath == "" || st.MountPath == "/" {
+			st.MountPath = m.mountPath
+		}
+		if st.Type == "" {
+			st.Type = m.cfg.Type
+		}
+		return st
+	}
+	return MountStatus{
+		Name:       m.cfg.Name,
+		MountPath:  m.mountPath,
+		Type:       m.cfg.Type,
+		Authorized: true,
+		NeedsAuth:  false,
+	}
+}
+
+// ListMountStatuses returns public authorization status for every mounted driver,
+// sorted by mount name. Non-OAuth mounts (local, alias) report Authorized: true, NeedsAuth: false.
+func (v *VFS) ListMountStatuses() []MountStatus {
+	v.mu.RLock()
+	entries := make([]*mountEntry, len(v.mounts))
+	copy(entries, v.mounts)
+	v.mu.RUnlock()
+
+	out := make([]MountStatus, len(entries))
+	for i, m := range entries {
+		out[i] = mountStatusForEntry(m)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func (v *VFS) findMountByName(mountName string) *mountEntry {
+	mountName = strings.TrimSpace(mountName)
+	if mountName == "" {
+		return nil
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	for _, m := range v.mounts {
+		if m.cfg.Name == mountName {
+			return m
+		}
+	}
+	for _, m := range v.mounts {
+		if strings.EqualFold(m.cfg.Name, mountName) {
+			return m
+		}
+	}
+	return nil
+}
+
+// MountStatus returns the public authorization status of a single mount by name.
+func (v *VFS) MountStatus(mountName string) (MountStatus, error) {
+	m := v.findMountByName(mountName)
+	if m == nil {
+		return MountStatus{}, fmt.Errorf("%w: mount %q", ErrNoMount, mountName)
+	}
+	return mountStatusForEntry(m), nil
+}
+
+// UpdateMountToken hot-updates an OAuth mount's refresh/access token in memory and
+// persists it via TokenStore, then invalidates all VFS caches.
+func (v *VFS) UpdateMountToken(ctx context.Context, mountName, refreshToken, accessToken string, expiresAt time.Time) error {
+	m := v.findMountByName(mountName)
+	if m == nil {
+		return fmt.Errorf("%w: mount %q", ErrNoMount, mountName)
+	}
+	drv, ok := m.driver.(OAuthMountDriver)
+	if !ok {
+		return fmt.Errorf("%w: mount %q (type %s)", ErrOAuthUnsupported, m.cfg.Name, m.cfg.Type)
+	}
+	if err := drv.SetToken(ctx, refreshToken, accessToken, expiresAt); err != nil {
+		return err
+	}
+	v.InvalidateAll()
+	return nil
+}
+
+// ExchangeMountAuthCode exchanges an OAuth authorization code on the server using the
+// mount's configured client credentials, persists the tokens, and invalidates all VFS caches.
+func (v *VFS) ExchangeMountAuthCode(ctx context.Context, mountName, code, redirectURI, codeVerifier string) error {
+	m := v.findMountByName(mountName)
+	if m == nil {
+		return fmt.Errorf("%w: mount %q", ErrNoMount, mountName)
+	}
+	drv, ok := m.driver.(OAuthMountDriver)
+	if !ok {
+		return fmt.Errorf("%w: mount %q (type %s)", ErrOAuthUnsupported, m.cfg.Name, m.cfg.Type)
+	}
+	if err := drv.ExchangeAuthCode(ctx, code, redirectURI, codeVerifier); err != nil {
+		return err
+	}
+	v.InvalidateAll()
+	return nil
+}
+
 // resolveMount performs longest-prefix mount matching for cleanPath.
 func (v *VFS) resolveMount(cleanPath string) (*mountEntry, string) {
 	v.mu.RLock()

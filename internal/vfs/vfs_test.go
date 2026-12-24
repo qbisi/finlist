@@ -42,7 +42,7 @@ func (s *memTokenStore) LoadOAuthToken(_ context.Context, mountName, seedHash st
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.records[mountName]
-	if !ok || rec.seedHash != seedHash {
+	if !ok || (seedHash != "" && rec.seedHash != "" && rec.seedHash != seedHash) {
 		return "", "", time.Time{}, false, nil
 	}
 	return rec.refreshToken, rec.accessToken, rec.expiresAt, true, nil
@@ -1099,5 +1099,312 @@ func TestVFSNewAndHeadProxyAndGDriveForbiddenNoRetry(t *testing.T) {
 	if got := apiHits.Load(); got != 1 {
 		t.Fatalf("expected non-rate-limit 403 to fail immediately without retry, got %d hits", got)
 	}
+}
+
+func TestDynamicOAuthUnauthenticatedStartupAndHotActivation(t *testing.T) {
+	ctx := context.Background()
+	store := newMemTokenStore()
+	nowVal := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return nowVal }
+
+	// Mock OneDrive OAuth + Graph API
+	odSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/common/oauth2/v2.0/token":
+			_ = r.ParseForm()
+			switch r.Form.Get("grant_type") {
+			case "authorization_code":
+				if r.Form.Get("code") != "od-code-1" || r.Form.Get("client_id") != "od-cid" || r.Form.Get("code_verifier") != "od-pkce-ver" {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "od-exchanged-at",
+					"refresh_token": "od-exchanged-rt",
+					"expires_in":    3600,
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "od-refreshed-at",
+					"refresh_token": "od-refreshed-rt",
+					"expires_in":    3600,
+				})
+			}
+		case strings.HasPrefix(r.URL.Path, "/v1.0/me/drive/root/children"):
+			if r.Header.Get("Authorization") != "Bearer od-pushed-at" && r.Header.Get("Authorization") != "Bearer od-exchanged-at" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{"id": "od-f1", "name": "OneDriveMovie.mkv", "size": 512, "file": map[string]string{"mimeType": "video/x-matroska"}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer odSrv.Close()
+
+	// Mock GDrive OAuth + Drive v3 API
+	var sawGDriveSecret atomic.Bool
+	gdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/token":
+			_ = r.ParseForm()
+			if r.Form.Get("grant_type") == "authorization_code" {
+				if r.Form.Get("client_id") != "gd-cid" || r.Form.Get("client_secret") != "gd-server-secret" ||
+					r.Form.Get("code") != "gd-code-99" || r.Form.Get("redirect_uri") != "http://127.0.0.1:53682/callback" {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+					return
+				}
+				sawGDriveSecret.Store(true)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "gd-exchanged-at",
+					"refresh_token": "gd-exchanged-rt",
+					"expires_in":    3600,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token_type":   "Bearer",
+				"access_token": "gd-refreshed-at",
+				"expires_in":   3600,
+			})
+		case "/drive/v3/files":
+			if r.Header.Get("Authorization") != "Bearer gd-exchanged-at" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{
+					{"id": "gd-f1", "name": "GDriveMovie.mkv", "mimeType": "video/x-matroska", "size": "2048"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gdSrv.Close()
+
+	localDir := t.TempDir()
+	mountsCfg := []config.MountConfig{
+		{
+			Name:      "od-personal",
+			MountPath: "/od",
+			Type:      "onedrive",
+			Region:    "global",
+			ClientID:  "od-cid",
+		},
+		{
+			Name:         "gd-main",
+			MountPath:    "/gd",
+			Type:         "gdrive",
+			ClientID:     "gd-cid",
+			ClientSecret: "gd-server-secret",
+		},
+		{
+			Name:      "dev-local",
+			MountPath: "/local",
+			Type:      "local",
+			RootDir:   localDir,
+		},
+		{
+			Name:      "all-media",
+			MountPath: "/all",
+			Type:      "alias",
+			Targets:   []string{"all:/od", "all:/gd"},
+			Policy:    "first",
+		},
+	}
+
+	v, err := New(mountsCfg, store,
+		WithClock(nowFn),
+		WithOneDriveOptions(WithOneDriveEndpoints(odSrv.URL, odSrv.URL), WithOneDriveNow(nowFn)),
+		WithGDriveOptions(WithGDriveEndpoints(gdSrv.URL+"/oauth2/token", gdSrv.URL+"/drive/v3"), WithGDriveNow(nowFn)),
+	)
+	if err != nil {
+		t.Fatalf("vfs.New with unauthenticated OAuth mounts must succeed, got: %v", err)
+	}
+
+	// 1. Check initial statuses (sorted by Name).
+	statuses := v.ListMountStatuses()
+	if len(statuses) != 4 {
+		t.Fatalf("expected 4 mount statuses, got %d", len(statuses))
+	}
+	if statuses[0].Name != "all-media" || !statuses[0].Authorized || statuses[0].NeedsAuth {
+		t.Fatalf("unexpected alias status: %+v", statuses[0])
+	}
+	if statuses[1].Name != "dev-local" || !statuses[1].Authorized || statuses[1].NeedsAuth {
+		t.Fatalf("unexpected local status: %+v", statuses[1])
+	}
+	if statuses[2].Name != "gd-main" || statuses[2].Authorized || !statuses[2].NeedsAuth || statuses[2].ClientID != "gd-cid" {
+		t.Fatalf("unexpected gdrive status: %+v", statuses[2])
+	}
+	if statuses[3].Name != "od-personal" || statuses[3].Authorized || !statuses[3].NeedsAuth || statuses[3].ClientID != "od-cid" || statuses[3].Region != "global" {
+		t.Fatalf("unexpected onedrive status: %+v", statuses[3])
+	}
+
+	// 2. Unauthenticated List/Get/Link return ErrNotAuthenticated.
+	for _, p := range []string{"/od", "/gd"} {
+		if _, err := v.List(ctx, p); !errors.Is(err, ErrNotAuthenticated) {
+			t.Fatalf("List(%s) expected ErrNotAuthenticated, got %v", p, err)
+		}
+		if _, err := v.Get(ctx, p); !errors.Is(err, ErrNotAuthenticated) {
+			t.Fatalf("Get(%s) expected ErrNotAuthenticated, got %v", p, err)
+		}
+		if _, err := v.Link(ctx, p+"/video.mkv"); !errors.Is(err, ErrNotAuthenticated) {
+			t.Fatalf("Link(%s/video.mkv) expected ErrNotAuthenticated, got %v", p, err)
+		}
+	}
+
+	// 3. Direct token push for OneDrive hot-activates immediately.
+	if err := v.UpdateMountToken(ctx, "od-personal", "od-pushed-rt", "od-pushed-at", nowVal.Add(time.Hour)); err != nil {
+		t.Fatalf("UpdateMountToken onedrive: %v", err)
+	}
+	odItems, err := v.List(ctx, "/od")
+	if err != nil || len(odItems) != 1 || odItems[0].Name != "OneDriveMovie.mkv" {
+		t.Fatalf("expected OneDrive to list immediately after UpdateMountToken, got %+v err=%v", odItems, err)
+	}
+	// Also test server-side code exchange on OneDrive with PKCE verifier.
+	if err := v.ExchangeMountAuthCode(ctx, "od-personal", "od-code-1", "http://127.0.0.1:53682/callback", "od-pkce-ver"); err != nil {
+		t.Fatalf("ExchangeMountAuthCode onedrive: %v", err)
+	}
+	odItems2, err := v.List(ctx, "/od")
+	if err != nil || len(odItems2) != 1 || odItems2[0].Name != "OneDriveMovie.mkv" {
+		t.Fatalf("expected OneDrive to list after ExchangeMountAuthCode, got %+v err=%v", odItems2, err)
+	}
+
+	// 4. Server-side code exchange for GDrive keeps client_secret on server and hot-activates immediately.
+	if err := v.ExchangeMountAuthCode(ctx, "gd-main", "gd-code-99", "http://127.0.0.1:53682/callback", ""); err != nil {
+		t.Fatalf("ExchangeMountAuthCode gdrive: %v", err)
+	}
+	if !sawGDriveSecret.Load() {
+		t.Fatal("expected server-side GDrive code exchange to send client_secret")
+	}
+	gdItems, err := v.List(ctx, "/gd")
+	if err != nil || len(gdItems) != 1 || gdItems[0].Name != "GDriveMovie.mkv" {
+		t.Fatalf("expected GDrive to list immediately after ExchangeMountAuthCode, got %+v err=%v", gdItems, err)
+	}
+
+	// Verify both tokens persisted with seedHash == "".
+	store.mu.Lock()
+	odRec := store.records["od-personal"]
+	gdRec := store.records["gd-main"]
+	store.mu.Unlock()
+	if odRec.seedHash != "" || odRec.refreshToken != "od-exchanged-rt" {
+		t.Fatalf("unexpected persisted onedrive record: %+v", odRec)
+	}
+	if gdRec.seedHash != "" || gdRec.refreshToken != "gd-exchanged-rt" {
+		t.Fatalf("unexpected persisted gdrive record: %+v", gdRec)
+	}
+
+	// 5. Simulated restart: new VFS with empty RefreshToken loads persisted tokens on init.
+	vRestarted, err := New(mountsCfg, store,
+		WithClock(nowFn),
+		WithOneDriveOptions(WithOneDriveEndpoints(odSrv.URL, odSrv.URL), WithOneDriveNow(nowFn)),
+		WithGDriveOptions(WithGDriveEndpoints(gdSrv.URL+"/oauth2/token", gdSrv.URL+"/drive/v3"), WithGDriveNow(nowFn)),
+	)
+	if err != nil {
+		t.Fatalf("vfs.New after restart: %v", err)
+	}
+	for _, st := range vRestarted.ListMountStatuses() {
+		if !st.Authorized || st.NeedsAuth {
+			t.Fatalf("expected mount %q to be authorized after restart from TokenStore, got %+v", st.Name, st)
+		}
+	}
+
+	// 6. Error handling checks.
+	if err := v.UpdateMountToken(ctx, "missing", "rt", "", time.Time{}); !errors.Is(err, ErrNoMount) {
+		t.Fatalf("expected ErrNoMount for unknown mount, got %v", err)
+	}
+	if err := v.UpdateMountToken(ctx, "dev-local", "rt", "", time.Time{}); !errors.Is(err, ErrOAuthUnsupported) {
+		t.Fatalf("expected ErrOAuthUnsupported for local mount, got %v", err)
+	}
+	if err := v.UpdateMountToken(ctx, "od-personal", "", "", time.Time{}); !errors.Is(err, ErrInvalidOAuthInput) {
+		t.Fatalf("expected ErrInvalidOAuthInput for empty refresh token, got %v", err)
+	}
+}
+
+func TestOAuthCLIExportedHelpers(t *testing.T) {
+	// 1. BuildGDriveAuthURL
+	uStr := BuildGDriveAuthURL("cid-123", "http://127.0.0.1:53682/callback", "state-xyz", "")
+	u, err := url.Parse(uStr)
+	if err != nil {
+		t.Fatalf("parse BuildGDriveAuthURL: %v", err)
+	}
+	q := u.Query()
+	if q.Get("client_id") != "cid-123" || q.Get("redirect_uri") != "http://127.0.0.1:53682/callback" ||
+		q.Get("state") != "state-xyz" || q.Get("access_type") != "offline" || q.Get("prompt") != "consent" ||
+		q.Get("scope") != defaultGDriveAuthScopes || q.Get("response_type") != "code" {
+		t.Fatalf("unexpected BuildGDriveAuthURL query: %s", uStr)
+	}
+
+	// 2. ExtractAuthCode
+	code, state, err := ExtractAuthCode("  http://127.0.0.1:53682/callback?state=st1&code=4%2F0AX-test_code&scope=drive  ")
+	if err != nil || code != "4/0AX-test_code" || state != "st1" {
+		t.Fatalf("ExtractAuthCode full URL: code=%q state=%q err=%v", code, state, err)
+	}
+	code, state, err = ExtractAuthCode("4/0AX-raw-code-123")
+	if err != nil || code != "4/0AX-raw-code-123" || state != "" {
+		t.Fatalf("ExtractAuthCode raw code: code=%q state=%q err=%v", code, state, err)
+	}
+	code, state, err = ExtractAuthCode("code=raw-q-code&state=st2")
+	if err != nil || code != "raw-q-code" || state != "st2" {
+		t.Fatalf("ExtractAuthCode query string: code=%q state=%q err=%v", code, state, err)
+	}
+	if _, _, err := ExtractAuthCode("http://127.0.0.1:53682/callback?error=access_denied&error_description=User+denied"); err == nil || !strings.Contains(err.Error(), "access_denied") {
+		t.Fatalf("expected oauth error, got %v", err)
+	}
+	if _, _, err := ExtractAuthCode("http://127.0.0.1:53682/callback?state=only"); err == nil {
+		t.Fatal("expected error for callback URL without code")
+	}
+	if _, _, err := ExtractAuthCode("   "); err == nil {
+		t.Fatal("expected error for empty input")
+	}
+
+	// 3. CaptureLocalOAuthCallback
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	redirectURI, waitFn, closeFn, err := CaptureLocalOAuthCallback(ctx, 0, "expected-state")
+	if err != nil {
+		t.Fatalf("CaptureLocalOAuthCallback: %v", err)
+	}
+	defer closeFn()
+	if !strings.HasPrefix(redirectURI, "http://127.0.0.1:") || !strings.HasSuffix(redirectURI, "/callback") {
+		t.Fatalf("unexpected redirectURI: %q", redirectURI)
+	}
+
+	// Wrong state should return 400 and NOT resolve waitFn.
+	badResp, err := http.Get(redirectURI + "?code=wrong&state=bad-state")
+	if err != nil {
+		t.Fatalf("GET bad state: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong state, got %d", badResp.StatusCode)
+	}
+
+	// Valid callback sent BEFORE waitFn is called must still be captured cleanly.
+	goodResp, err := http.Get(redirectURI + "?code=captured-code-77&state=expected-state")
+	if err != nil {
+		t.Fatalf("GET valid callback: %v", err)
+	}
+	_ = goodResp.Body.Close()
+	if goodResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid callback, got %d", goodResp.StatusCode)
+	}
+
+	gotCode, err := waitFn(ctx)
+	if err != nil || gotCode != "captured-code-77" {
+		t.Fatalf("waitFn: code=%q err=%v", gotCode, err)
+	}
+	// Idempotent closeFn check.
+	closeFn()
 }
 

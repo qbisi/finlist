@@ -70,12 +70,12 @@ flowchart TD
 #### 驱动规格
 1. **`onedrive`（Microsoft Graph API）**：
    - 支持个人版（`/v1.0/me/drive`）与 SharePoint（`/v1.0/sites/{site_id}/drive`），按路径（`root_path`）寻址。
-   - **OAuth 认证**：自填 `client_id` / `client_secret`（公共客户端允许留空）+ `refresh_token`，**运行时刷新不强制 `redirect_uri`**。
-   - **修复 OpenList 隐患**：Token 刷新必须加并发互斥锁（`sync.Mutex`）；因微软会轮换 `refresh_token`，刷新成功后必须**原子持久化到 SQLite 状态表**（不能依赖只读的 NixOS `config.yaml`）。
+   - **OAuth 认证**：静态配置仅需 `client_id`（公共客户端 `client_secret` 允许留空）；`refresh_token` 可选（推荐留空并通过 `finlist auth` 交互式授权热加载），**运行时刷新不强制 `redirect_uri`**。未授权挂载不阻塞服务启动，访问时返回 `ErrNotAuthenticated`。
+   - **修复 OpenList 隐患**：Token 刷新必须加并发互斥锁（`sync.Mutex`）；因微软会轮换 `refresh_token`，刷新成功后必须**原子持久化到 SQLite 状态表**（与只读 NixOS `config.yaml` / `sops-nix` 静态配置彻底解耦）。
    - **播放策略**：默认支持 **302 直链**（`@microsoft.graph.downloadUrl`，显式设置 35 分钟 Link TTL），可选配置 `custom_host`（如 Cloudflare Worker 反代并补齐 CORS）或 `proxy: true` 强制代理。
 2. **`gdrive`（Google Drive API v3）**：
    - 按 `root_folder_id` 寻址，全量开启 `includeItemsFromAllDrives=true&supportsAllDrives=true`（支持共享云端硬盘），自动解析 Shortcut 目标。
-   - **OAuth 认证**：自填 `client_id` / `client_secret` + `refresh_token`（同时可选支持 Service Account JSON）。刷新请求不传 `redirect_uri`。
+   - **OAuth 认证**：静态配置仅需 `client_id` / `client_secret`（同时可选支持 Service Account JSON）；`refresh_token` 可选（推荐通过 `finlist auth` 交互式授权由服务端使用自身 `client_secret` 完成 code 换取并热加载）。刷新请求不传 `redirect_uri`。
    - **修复 OpenList 隐患**：刷新加互斥锁、限制 401 重试次数（最多 1 次）、显式设置 45 分钟 Link TTL、对 403/429 限流实现指数退避与 `Retry-After` 支持。
    - **播放策略**：强制 `MustProxy: true`，由 `finlist` 透传 `Authorization: Bearer` 并完整转发 HTTP `Range` / `206 Partial Content`。
 3. **`alias`（虚拟聚合/容灾驱动）**：
@@ -88,10 +88,11 @@ flowchart TD
 - 两级缓存：目录缓存（默认 5m TTL，可按挂载配置）+ 直链缓存（遵循驱动 `ExpiresAt`，默认 ≤35m），均用 `singleflight` 合并并发穿透；
 - 限速递归遍历（`rate.Limiter` 控制每挂载 QPS，防止触发网盘风控）。
 
-#### CLI OAuth 辅助工具
-内置一次性授权子命令，方便首次拿取 `refresh_token`：
-- `finlist auth onedrive`：支持 **Device Code Flow**（无需回调地址）或本地 `http://127.0.0.1:<port>/callback`；
-- `finlist auth gdrive`：拉起本地临时 `http://127.0.0.1:<port>/callback` 完成授权并打印 `refresh_token`（支持传入 `--redirect-uri` 适配 Web App 回调）。
+#### CLI 交互式 OAuth 授权向导（`rclone config` 风格）
+内置 `finlist auth` 交互式向导（直接与运行中的 `finlist.service` 通信，支持 HTTP/HTTPS 与 Unix Domain Socket `unix:///run/finlist/finlist.sock`，避免 `sops-nix` 轮换漂移与 `/var/lib/finlist` 权限问题）：
+- 管理员鉴权后拉取 `GET /api/finlist/mounts` 展示 OAuth 挂载列表与授权状态（绝不泄露 `client_secret` 或任何 token）；
+- **OneDrive**：运行 Microsoft Device Code Flow（无需 `client_secret`），将 token 推送至 `POST /api/finlist/mounts/{name}/token`，由服务端写入 SQLite 并即时生效（免重启）；
+- **Google Drive**：本地 Mac/桌面端支持拉起本地 `http://127.0.0.1:53682/callback` 自动接收回调；无头 NixOS VPS 支持 `--headless` 粘贴回调 URL 模式，仅提交 `code` + `redirect_uri` 给服务端用其自身的 `client_secret` 换取 token 并热加载。
 
 ---
 
@@ -166,15 +167,16 @@ flowchart TD
 ### M5. 配置体系与诊断能力（Phase 1 配置文件驱动）
 
 > [!IMPORTANT]
-> **NixOS 只读配置与 Token 轮换解耦**：NixOS 生成的 `config.yaml` 通常位于只读的 `/nix/store`，而 OneDrive 每次刷新都会轮换 `refresh_token`。因此 `config.yaml` 仅提供初始凭据（支持 `${ENV_VAR}` 从 systemd `EnvironmentFile` 注入），运行时刷新得到的新 `refresh_token` 统一写入可写的 SQLite `oauth_tokens` 表（记录初始 token 哈希：仅当配置更换了新的初始 token 时才覆盖 DB 记录）。
+> **NixOS 只读配置与动态 Token 彻底解耦（Mode 1）**：NixOS 生成的 `config.yaml` 通常位于只读的 `/nix/store`，且静态凭据由 `sops-nix` / systemd `EnvironmentFile` 管理。为避免 `refresh_token` 轮换导致 `sops-nix` 漂移与 `/var/lib/finlist` 文件权限冲突，`config.yaml` 仅保存静态的 `client_id` / `client_secret`（无需写 `refresh_token`），未授权挂载不阻塞 `finlist serve` 启动；交互式执行 `finlist auth` 通过 HTTP/HTTPS 或 Unix Socket 推送 token / auth code，由 `finlist.service` 统一持久化到 SQLite `oauth_tokens` 表并即时热加载。
 
 - `config.yaml` 结构概览：
   - `server`: 监听地址（支持 `unix:///run/finlist/finlist.sock` 或 `127.0.0.1:8096`）、`data_dir`、`cache_dir`、`web_dir`、`log_http_compat`；
   - `auth`: 个人用户名 + 密码哈希（或初始密码环境变量）；
   - `tmdb`: `api_key`（环境变量注入）、`language: zh-CN`、`proxy`（可选）；
-  - `mounts`: `onedrive` / `gdrive` / `alias` / `local` 挂载定义；
+  - `mounts`: `onedrive` / `gdrive` / `alias` / `local` 挂载定义（OAuth 挂载仅需静态 `client_id` / `client_secret`）；
   - `libraries`: 媒体库列表（`name`、`type: movies | tvshows`、`paths: ["/alias-movies"]`、`scan_concurrency: 2`）；**仅支持手动触发扫库，不设后台定时扫库**，单次扫库通过全局互斥锁防重入，并严格限制探测/刮削并发度与每挂载 QPS。
 - 轻量运维 API（`/api/finlist/*`，需管理员 Token）：
+  - `GET /api/finlist/mounts`（列出各挂载授权状态，绝不泄露 `client_secret` 或任何 token）、`POST /api/finlist/mounts/{name}/token`（接收直接 token 或由服务端完成 `code` 换取，持久化 SQLite 并热加载挂载）；
   - `POST /api/finlist/scan`（手动触发指定或全库增量扫描，受全局单任务锁 + 并发上限约束）、`GET /api/finlist/scan/status`、`GET /api/finlist/health`。
 - 诊断日志（`log_http_compat: true`）：记录客户端标识、所有 4xx/5xx/404 请求与脱敏参数，专用于 Findroid 联调排错。
 

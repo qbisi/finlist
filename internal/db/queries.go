@@ -243,10 +243,13 @@ func (s *Store) DeleteSession(ctx context.Context, token string) error {
 // OAuth Token Rotation Store
 // ---------------------------------------------------------------------------
 
-// LoadOAuthToken loads the persisted OAuth token for mountName only when the
-// stored seed_hash matches seedHash. When the initial token in read-only
-// config changes, seedHash differs and ErrNotFound is returned so the new
-// bootstrap token overrides stale DB state.
+// LoadOAuthToken loads the persisted OAuth token for mountName.
+//   - When seedHash == "" (no static refresh_token in config), any persisted row
+//     for mountName is returned directly regardless of stored seed_hash.
+//   - When seedHash != "", the row is returned if stored seed_hash matches
+//     seedHash OR if stored seed_hash == "" (interactive re-authorization via
+//     the admin API takes precedence over a static config seed). Otherwise
+//     ErrNotFound is returned so a changed bootstrap token overrides stale DB state.
 func (s *Store) LoadOAuthToken(ctx context.Context, mountName, seedHash string) (*OAuthToken, error) {
 	var tok OAuthToken
 	var expiresAt, updatedAt string
@@ -261,7 +264,7 @@ func (s *Store) LoadOAuthToken(ctx context.Context, mountName, seedHash string) 
 		}
 		return nil, err
 	}
-	if tok.SeedHash != seedHash {
+	if seedHash != "" && tok.SeedHash != "" && tok.SeedHash != seedHash {
 		return nil, ErrNotFound
 	}
 	tok.ExpiresAt = parseTime(expiresAt)

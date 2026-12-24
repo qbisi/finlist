@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -330,16 +331,7 @@ func AuthGDrive(ctx context.Context, opts GDriveAuthOptions) (*OAuthResult, erro
 		redirectURI = fmt.Sprintf("http://%s%s", ln.Addr().String(), callbackPath)
 	}
 
-	q := url.Values{}
-	q.Set("client_id", opts.ClientID)
-	q.Set("redirect_uri", redirectURI)
-	q.Set("response_type", "code")
-	q.Set("scope", scopes)
-	q.Set("access_type", "offline")
-	q.Set("prompt", "consent")
-	q.Set("state", state)
-
-	authURL := authBase + "?" + q.Encode()
+	authURL := buildGDriveAuthURLWithBase(authBase, opts.ClientID, redirectURI, state, scopes)
 	fmt.Fprintf(out, "Open the following URL in your browser to authorize Google Drive:\n%s\n", authURL)
 
 	code, err := waitForAuthCallback(ctx, ln, callbackPath, state)
@@ -355,6 +347,199 @@ func AuthGDrive(ctx context.Context, opts GDriveAuthOptions) (*OAuthResult, erro
 	form.Set("redirect_uri", redirectURI)
 
 	return exchangeAuthorizationCode(ctx, client, tokenURL, form, "gdrive")
+}
+
+// BuildGDriveAuthURL builds the Google OAuth2 authorization URL with offline access
+// and explicit consent prompt so Google always returns a refresh_token.
+func BuildGDriveAuthURL(clientID, redirectURI, state, scopes string) string {
+	return buildGDriveAuthURLWithBase(defaultGDriveAuthURL, clientID, redirectURI, state, scopes)
+}
+
+func buildGDriveAuthURLWithBase(authBase, clientID, redirectURI, state, scopes string) string {
+	authBase = strings.TrimSpace(authBase)
+	if authBase == "" {
+		authBase = defaultGDriveAuthURL
+	}
+	scopes = strings.TrimSpace(scopes)
+	if scopes == "" {
+		scopes = defaultGDriveAuthScopes
+	}
+	q := url.Values{}
+	q.Set("client_id", strings.TrimSpace(clientID))
+	q.Set("redirect_uri", strings.TrimSpace(redirectURI))
+	q.Set("response_type", "code")
+	q.Set("scope", scopes)
+	q.Set("access_type", "offline")
+	q.Set("prompt", "consent")
+	if strings.TrimSpace(state) != "" {
+		q.Set("state", strings.TrimSpace(state))
+	}
+	return authBase + "?" + q.Encode()
+}
+
+// ExtractAuthCode parses either a full pasted OAuth callback URL
+// (e.g. "http://127.0.0.1:53682/callback?code=...&state=...") or a raw
+// authorization code string for headless CLI flows.
+func ExtractAuthCode(input string) (code string, state string, err error) {
+	s := strings.TrimSpace(input)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return "", "", errors.New("empty authorization code or callback URL")
+	}
+
+	if strings.Contains(s, "://") || strings.HasPrefix(s, "/") || strings.Contains(s, "?") {
+		u, parseErr := url.Parse(s)
+		if parseErr != nil {
+			return "", "", fmt.Errorf("invalid callback URL: %w", parseErr)
+		}
+		q := u.Query()
+		if errCode := strings.TrimSpace(q.Get("error")); errCode != "" {
+			errDesc := strings.TrimSpace(q.Get("error_description"))
+			if errDesc != "" {
+				return "", strings.TrimSpace(q.Get("state")), fmt.Errorf("oauth error %s: %s", errCode, errDesc)
+			}
+			return "", strings.TrimSpace(q.Get("state")), fmt.Errorf("oauth error %s", errCode)
+		}
+		c := strings.TrimSpace(q.Get("code"))
+		if c == "" {
+			return "", strings.TrimSpace(q.Get("state")), errors.New("callback URL is missing the code query parameter")
+		}
+		return c, strings.TrimSpace(q.Get("state")), nil
+	}
+
+	if strings.HasPrefix(s, "code=") || strings.Contains(s, "&code=") || strings.HasPrefix(s, "error=") || strings.Contains(s, "&error=") {
+		q, parseErr := url.ParseQuery(s)
+		if parseErr != nil {
+			return "", "", fmt.Errorf("invalid callback query string: %w", parseErr)
+		}
+		if errCode := strings.TrimSpace(q.Get("error")); errCode != "" {
+			errDesc := strings.TrimSpace(q.Get("error_description"))
+			if errDesc != "" {
+				return "", strings.TrimSpace(q.Get("state")), fmt.Errorf("oauth error %s: %s", errCode, errDesc)
+			}
+			return "", strings.TrimSpace(q.Get("state")), fmt.Errorf("oauth error %s", errCode)
+		}
+		c := strings.TrimSpace(q.Get("code"))
+		if c == "" {
+			return "", strings.TrimSpace(q.Get("state")), errors.New("missing code parameter")
+		}
+		return c, strings.TrimSpace(q.Get("state")), nil
+	}
+
+	if strings.ContainsAny(s, " \t\r\n") {
+		return "", "", errors.New("invalid authorization code: contains whitespace")
+	}
+	return s, "", nil
+}
+
+// CaptureLocalOAuthCallback starts a temporary local HTTP server listening on
+// 127.0.0.1:<port>/callback (port 0 chooses an ephemeral port) and returns the
+// bound redirectURI immediately before waiting for the browser callback.
+// Call closeFn to ensure the listener is stopped if waitFn is not called.
+func CaptureLocalOAuthCallback(
+	ctx context.Context,
+	port int,
+	expectedState string,
+) (redirectURI string, waitFn func(context.Context) (code string, err error), closeFn func(), err error) {
+	listenAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("listen %s: %w", listenAddr, err)
+	}
+
+	const callbackPath = "/callback"
+	redirectURI = fmt.Sprintf("http://%s%s", ln.Addr().String(), callbackPath)
+
+	type callbackOutcome struct {
+		code string
+		err  error
+	}
+	resultCh := make(chan callbackOutcome, 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(callbackPath, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if errCode := q.Get("error"); errCode != "" {
+			errDesc := q.Get("error_description")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, "<html><body><h3>Authorization failed: %s</h3><p>%s</p></body></html>", errCode, errDesc)
+			select {
+			case resultCh <- callbackOutcome{err: fmt.Errorf("oauth error %s: %s", errCode, errDesc)}:
+			default:
+			}
+			return
+		}
+		if expectedState != "" && q.Get("state") != expectedState {
+			http.Error(w, "invalid state parameter", http.StatusBadRequest)
+			return
+		}
+		code := q.Get("code")
+		if code == "" {
+			http.Error(w, "missing code parameter", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, "<html><body><h3>Authorization successful!</h3><p>You may close this tab and return to the terminal.</p></body></html>")
+		select {
+		case resultCh <- callbackOutcome{code: code}:
+		default:
+		}
+	})
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	closedCh := make(chan struct{})
+	var closeOnce sync.Once
+	closeFn = func() {
+		closeOnce.Do(func() {
+			close(closedCh)
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+			_ = ln.Close()
+		})
+	}
+
+	if ctx != nil && ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				closeFn()
+			case <-closedCh:
+			}
+		}()
+	}
+
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	waitFn = func(waitCtx context.Context) (string, error) {
+		defer closeFn()
+		if waitCtx == nil {
+			waitCtx = context.Background()
+		}
+		var outerDone <-chan struct{}
+		if ctx != nil {
+			outerDone = ctx.Done()
+		}
+		select {
+		case outcome := <-resultCh:
+			return outcome.code, outcome.err
+		case <-waitCtx.Done():
+			return "", waitCtx.Err()
+		case <-outerDone:
+			return "", ctx.Err()
+		}
+	}
+
+	return redirectURI, waitFn, closeFn, nil
 }
 
 func resolveCallbackListener(port int, redirectURI string) (listenAddr, callbackPath, explicitRedirect string, err error) {
@@ -439,6 +624,13 @@ func waitForAuthCallback(ctx context.Context, ln net.Listener, callbackPath, exp
 }
 
 func exchangeAuthorizationCode(ctx context.Context, client *http.Client, tokenURL string, form url.Values, provider string) (*OAuthResult, error) {
+	return exchangeAuthorizationCodeWithClock(ctx, client, tokenURL, form, provider, time.Now)
+}
+
+func exchangeAuthorizationCodeWithClock(ctx context.Context, client *http.Client, tokenURL string, form url.Values, provider string, nowFn func() time.Time) (*OAuthResult, error) {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, fmt.Errorf("%s auth: build token exchange request: %w", provider, err)
@@ -478,7 +670,7 @@ func exchangeAuthorizationCode(ctx context.Context, client *http.Client, tokenUR
 		RefreshToken: tr.RefreshToken,
 		TokenType:    tr.TokenType,
 		Scope:        tr.Scope,
-		ExpiresAt:    time.Now().Add(time.Duration(expiresIn) * time.Second),
+		ExpiresAt:    nowFn().Add(time.Duration(expiresIn) * time.Second),
 	}, nil
 }
 

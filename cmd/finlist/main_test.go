@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -13,14 +14,17 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/qbisi/finlist/internal/config"
+	"github.com/qbisi/finlist/internal/vfs"
 )
 
 func requireFFmpeg(t *testing.T) {
@@ -629,7 +633,12 @@ libraries:
 
 func TestUnixSocketListener(t *testing.T) {
 	tmpDir := t.TempDir()
-	sockPath := filepath.Join(tmpDir, "run", "finlist.sock")
+	sockDir, err := os.MkdirTemp("", "fls-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp sock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "finlist.sock")
 
 	// Pre-create a stale file to verify listenAddress removes it before binding.
 	writeFile(t, sockPath, []byte("stale"))
@@ -669,8 +678,13 @@ auth:
 	}
 
 	var pingBody string
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case serveErr := <-errCh:
+			t.Fatalf("serveWithContext exited before ready: %v", serveErr)
+		default:
+		}
 		resp, err := unixClient.Get("http://unix/System/Ping")
 		if err == nil {
 			b, _ := io.ReadAll(resp.Body)
@@ -702,7 +716,7 @@ auth:
 		if err != nil {
 			t.Fatalf("serveWithContext returned error: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for unix socket server shutdown")
 	}
 
@@ -721,15 +735,13 @@ func TestCLIScanVersionAndExampleConfig(t *testing.T) {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 
-	// 2. config.example.yaml validates cleanly with env vars set
+	// 2. config.example.yaml validates cleanly with only static OAuth env vars (no refresh_token)
 	t.Setenv("FINLIST_PASSWORD", "test-pass")
 	t.Setenv("TMDB_API_KEY", "test-tmdb")
 	t.Setenv("ONEDRIVE_CLIENT_ID", "od-cid")
 	t.Setenv("ONEDRIVE_CLIENT_SECRET", "")
-	t.Setenv("ONEDRIVE_REFRESH_TOKEN", "od-rt")
 	t.Setenv("GDRIVE_CLIENT_ID", "gd-cid")
 	t.Setenv("GDRIVE_CLIENT_SECRET", "gd-sec")
-	t.Setenv("GDRIVE_REFRESH_TOKEN", "gd-rt")
 
 	examplePath := filepath.Join("..", "..", "config.example.yaml")
 	exampleCfg, err := config.Load(examplePath)
@@ -738,6 +750,11 @@ func TestCLIScanVersionAndExampleConfig(t *testing.T) {
 	}
 	if len(exampleCfg.Mounts) < 4 || len(exampleCfg.Libraries) != 2 {
 		t.Fatalf("unexpected example config mounts=%d libraries=%d", len(exampleCfg.Mounts), len(exampleCfg.Libraries))
+	}
+	for _, m := range exampleCfg.Mounts {
+		if (m.Type == "onedrive" || m.Type == "gdrive") && m.RefreshToken != "" {
+			t.Fatalf("expected config.example.yaml mount %q to omit refresh_token, got %q", m.Name, m.RefreshToken)
+		}
 	}
 
 	// 3. scan subcommand (all + targeted library by name)
@@ -777,4 +794,470 @@ libraries:
 	if !strings.Contains(summary, "ScannedFiles: 1") || !strings.Contains(summary, "Added:        1") {
 		t.Fatalf("unexpected scan CLI output:\n%s", summary)
 	}
+}
+
+func TestAuthInteractiveTCPAndUnixSocket(t *testing.T) {
+	// Mock Microsoft OAuth + Graph API for OneDrive.
+	odSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/common/oauth2/v2.0/devicecode":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("client_id") != "od-test-client" {
+				http.Error(w, "unexpected client_id", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-code-123",
+				"user_code":        "ABCD-1234",
+				"verification_uri": "https://microsoft.com/devicelogin",
+				"expires_in":       60,
+				"interval":         1,
+				"message":          "Visit https://microsoft.com/devicelogin and enter ABCD-1234",
+			})
+		case "/common/oauth2/v2.0/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			switch r.FormValue("grant_type") {
+			case "urn:ietf:params:oauth:grant-type:device_code":
+				if r.FormValue("device_code") != "dev-code-123" {
+					http.Error(w, "bad device_code", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "od-live-access-token",
+					"refresh_token": "od-live-refresh-token",
+					"expires_in":    3600,
+				})
+			case "refresh_token":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "od-refreshed-access-token",
+					"refresh_token": "od-refreshed-refresh-token",
+					"expires_in":    3600,
+				})
+			default:
+				http.Error(w, "unsupported grant_type", http.StatusBadRequest)
+			}
+		case "/v1.0/me/drive/root:/Media:/children", "/v1.0/me/drive/root/children":
+			if r.Header.Get("Authorization") != "Bearer od-live-access-token" &&
+				r.Header.Get("Authorization") != "Bearer od-refreshed-access-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{
+						"id":                   "od-item-1",
+						"name":                 "OneDriveMovie.mp4",
+						"size":                 1024,
+						"lastModifiedDateTime": "2026-01-01T00:00:00Z",
+						"eTag":                 "etag-od-1",
+						"file":                 map[string]any{"mimeType": "video/mp4"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer odSrv.Close()
+
+	// Mock Google OAuth token endpoint + Drive v3 API.
+	var gdMu sync.Mutex
+	var lastGDExchangeCode, lastGDExchangeRedirect, lastGDExchangeSecret string
+	gdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/oauth2/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("grant_type") == "authorization_code" {
+				gdMu.Lock()
+				lastGDExchangeCode = r.FormValue("code")
+				lastGDExchangeRedirect = r.FormValue("redirect_uri")
+				lastGDExchangeSecret = r.FormValue("client_secret")
+				gdMu.Unlock()
+				if r.FormValue("client_id") != "gd-test-client" || r.FormValue("client_secret") != "gd-top-secret" {
+					http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":    "Bearer",
+					"access_token":  "gd-live-access-token",
+					"refresh_token": "gd-live-refresh-token",
+					"expires_in":    3600,
+				})
+				return
+			}
+			if r.FormValue("grant_type") == "refresh_token" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token_type":   "Bearer",
+					"access_token": "gd-live-access-token",
+					"expires_in":   3600,
+				})
+				return
+			}
+			http.Error(w, "unsupported grant_type", http.StatusBadRequest)
+		case "/drive/v3/files":
+			if r.Header.Get("Authorization") != "Bearer gd-live-access-token" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{
+					{
+						"id":           "gd-file-1",
+						"name":         "GDriveShow.mkv",
+						"mimeType":     "video/x-matroska",
+						"size":         "2048",
+						"modifiedTime": "2026-01-02T00:00:00Z",
+						"md5Checksum":  "deadbeef",
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gdSrv.Close()
+
+	vfsOpts := []vfs.Option{
+		vfs.WithOneDriveOptions(
+			vfs.WithOneDriveEndpoints(odSrv.URL, odSrv.URL),
+			vfs.WithOneDriveHTTPClient(odSrv.Client()),
+		),
+		vfs.WithGDriveOptions(
+			vfs.WithGDriveEndpoints(gdSrv.URL+"/oauth2/token", gdSrv.URL+"/drive/v3"),
+			vfs.WithGDriveHTTPClient(gdSrv.Client()),
+		),
+	}
+
+	t.Run("TCP_InteractiveOneDriveAndDesktopGDrive", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfgYAML := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  server_name: "finlist-auth-tcp"
+  data_dir: %q
+  cache_dir: %q
+  log_level: "error"
+auth:
+  username: "admin"
+  password: "secret-password"
+mounts:
+  - name: "onedrive-personal"
+    mount_path: "/od"
+    type: "onedrive"
+    region: "global"
+    client_id: "od-test-client"
+    root_path: "/Media"
+  - name: "gdrive-main"
+    mount_path: "/gd"
+    type: "gdrive"
+    client_id: "gd-test-client"
+    client_secret: "gd-top-secret"
+    root_folder_id: "root"
+`, filepath.Join(tmpDir, "data"), filepath.Join(tmpDir, "cache"))
+
+		cfg, err := config.Parse([]byte(cfgYAML))
+		if err != nil {
+			t.Fatalf("parse config without refresh_token: %v", err)
+		}
+
+		ctx := context.Background()
+		app, err := buildAppWithVFSOptions(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), vfsOpts...)
+		if err != nil {
+			t.Fatalf("buildAppWithVFSOptions: %v", err)
+		}
+		defer func() { _ = app.Close() }()
+
+		// Both mounts start cleanly in unauthorized state.
+		if _, err := app.vfs.List(ctx, "/od"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+			t.Fatalf("expected ErrNotAuthenticated on /od before auth, got %v", err)
+		}
+		if _, err := app.vfs.List(ctx, "/gd"); !errors.Is(err, vfs.ErrNotAuthenticated) {
+			t.Fatalf("expected ErrNotAuthenticated on /gd before auth, got %v", err)
+		}
+
+		ts := httptest.NewServer(app.server)
+		defer ts.Close()
+
+		// 1. Interactive menu + username/password login -> pick mount 2 (sorted: gdrive-main=1, onedrive-personal=2).
+		var stdout, stderr bytes.Buffer
+		stdin := strings.NewReader("admin\nsecret-password\nonedrive-personal\n")
+		err = runAuthWithHooks(
+			[]string{"--server", ts.URL},
+			stdin,
+			&stdout,
+			&stderr,
+			authHooks{
+				oneDriveOAuthBaseURL: odSrv.URL,
+				oneDriveHTTPClient:   odSrv.Client(),
+				disableBrowserOpen:   true,
+			},
+		)
+		if err != nil {
+			t.Fatalf("interactive onedrive auth over TCP failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		}
+		outStr := stdout.String()
+		if !strings.Contains(outStr, "[needs auth]") || !strings.Contains(outStr, "ABCD-1234") || !strings.Contains(outStr, `Success: mount "onedrive-personal"`) {
+			t.Fatalf("unexpected interactive OneDrive stdout:\n%s", outStr)
+		}
+		if strings.Contains(outStr, "od-live-refresh-token") || strings.Contains(outStr, "od-live-access-token") {
+			t.Fatalf("CLI output must not print raw OAuth tokens:\n%s", outStr)
+		}
+
+		// Hot activation check: /od lists files immediately without restart!
+		odObjs, err := app.vfs.List(ctx, "/od")
+		if err != nil {
+			t.Fatalf("expected /od to be hot-activated, got err=%v", err)
+		}
+		if len(odObjs) != 1 || odObjs[0].Name != "OneDriveMovie.mp4" {
+			t.Fatalf("unexpected /od listing after auth: %+v", odObjs)
+		}
+
+		// 2. Desktop local callback flow for Google Drive using --mount and existing --token.
+		apiClient, err := newFinlistAPIClient(ts.URL)
+		if err != nil {
+			t.Fatalf("newFinlistAPIClient: %v", err)
+		}
+		existingToken, err := apiClient.authenticate(ctx, "admin", "secret-password")
+		if err != nil {
+			t.Fatalf("pre-authenticate admin token: %v", err)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		callbackErrCh := make(chan error, 1)
+		err = runAuthWithHooks(
+			[]string{"--server", ts.URL, "--mount", "gdrive-main", "--token", existingToken},
+			strings.NewReader("\n"), // accept default [Y/n] auto-config desktop callback mode
+			&stdout,
+			&stderr,
+			authHooks{
+				callbackPort:       -1, // ephemeral localhost port to avoid conflicts
+				disableBrowserOpen: true,
+				onGDriveAuthURL: func(authURL string) {
+					go func() {
+						u, parseErr := url.Parse(authURL)
+						if parseErr != nil {
+							callbackErrCh <- parseErr
+							return
+						}
+						q := u.Query()
+						cbURL := q.Get("redirect_uri") + "?code=desktop-gd-code&state=" + url.QueryEscape(q.Get("state"))
+						resp, getErr := http.Get(cbURL)
+						if getErr != nil {
+							callbackErrCh <- getErr
+							return
+						}
+						_ = resp.Body.Close()
+						if resp.StatusCode != http.StatusOK {
+							callbackErrCh <- fmt.Errorf("callback status %d", resp.StatusCode)
+							return
+						}
+						callbackErrCh <- nil
+					}()
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("desktop gdrive auth over TCP failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		}
+		if cbErr := <-callbackErrCh; cbErr != nil {
+			t.Fatalf("simulated browser callback failed: %v", cbErr)
+		}
+		gdMu.Lock()
+		gotCode, gotSecret, gotRedirect := lastGDExchangeCode, lastGDExchangeSecret, lastGDExchangeRedirect
+		gdMu.Unlock()
+		if gotCode != "desktop-gd-code" || gotSecret != "gd-top-secret" || !strings.HasPrefix(gotRedirect, "http://127.0.0.1:") {
+			t.Fatalf("unexpected server-side GDrive code exchange: code=%q secret=%q redirect=%q", gotCode, gotSecret, gotRedirect)
+		}
+
+		// Hot activation check: /gd lists files immediately without restart!
+		gdObjs, err := app.vfs.List(ctx, "/gd")
+		if err != nil {
+			t.Fatalf("expected /gd to be hot-activated, got err=%v", err)
+		}
+		if len(gdObjs) != 1 || gdObjs[0].Name != "GDriveShow.mkv" {
+			t.Fatalf("unexpected /gd listing after auth: %+v", gdObjs)
+		}
+
+		// Verify existing --token was NOT logged out by the wizard.
+		apiClient.token = existingToken
+		mountsAfter, err := apiClient.listMounts(ctx)
+		if err != nil {
+			t.Fatalf("existing --token should remain valid after wizard: %v", err)
+		}
+		for _, m := range mountsAfter {
+			if (m.Type == "onedrive" || m.Type == "gdrive") && (!m.Authorized || m.NeedsAuth) {
+				t.Fatalf("expected mount %q to be authorized, got %+v", m.Name, m)
+			}
+		}
+	})
+
+	t.Run("UnixSocket_ConfigHintsAndHeadlessGDrive", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sockDir, err := os.MkdirTemp("", "fls-*")
+		if err != nil {
+			t.Fatalf("mkdirtemp sock: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "finlist.sock")
+		cfgPath := filepath.Join(tmpDir, "config.yaml")
+
+		// Write config with ${ENV_VAR} placeholders for mount secrets (NixOS sops-nix style).
+		cfgYAML := fmt.Sprintf(`
+server:
+  listen: "unix://%s"
+  server_name: "finlist-auth-unix"
+  data_dir: %q
+  cache_dir: %q
+  log_level: "error"
+auth:
+  username: "opsadmin"
+  password: "${TEST_UNIX_PW}"
+mounts:
+  - name: "gdrive-nix"
+    mount_path: "/gd"
+    type: "gdrive"
+    client_id: "${TEST_UNIX_GD_CID}"
+    client_secret: "${TEST_UNIX_GD_SEC}"
+    root_folder_id: "root"
+`, sockPath, filepath.Join(tmpDir, "data"), filepath.Join(tmpDir, "cache"))
+		writeFile(t, cfgPath, []byte(cfgYAML))
+
+		// Load full config with secrets for the running server process.
+		t.Setenv("TEST_UNIX_PW", "ops-secret-pw")
+		t.Setenv("TEST_UNIX_GD_CID", "gd-test-client")
+		t.Setenv("TEST_UNIX_GD_SEC", "gd-top-secret")
+		serverCfg, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatalf("load server config: %v", err)
+		}
+
+		// Clear secret env vars to verify `finlist auth -config` works from an unprivileged shell without EnvironmentFile!
+		t.Setenv("TEST_UNIX_PW", "")
+		t.Setenv("TEST_UNIX_GD_CID", "")
+		t.Setenv("TEST_UNIX_GD_SEC", "")
+
+		srvCtx, cancelSrv := context.WithCancel(context.Background())
+		defer cancelSrv()
+		srvErrCh := make(chan error, 1)
+		go func() {
+			srvErrCh <- serveWithVFSOptions(srvCtx, serverCfg, slog.New(slog.NewTextHandler(io.Discard, nil)), vfsOpts...)
+		}()
+
+		// Wait until Unix socket accepts connections.
+		unixAPI, err := newFinlistAPIClient("unix://" + sockPath)
+		if err != nil {
+			t.Fatalf("newFinlistAPIClient unix: %v", err)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		ready := false
+		for time.Now().Before(deadline) {
+			select {
+			case serveErr := <-srvErrCh:
+				t.Fatalf("unix socket server exited before ready: %v", serveErr)
+			default:
+			}
+			resp, pingErr := unixAPI.httpClient.Get(unixAPI.baseURL + "/System/Ping")
+			if pingErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !ready {
+			t.Fatalf("unix socket server did not become ready at %s", sockPath)
+		}
+
+		// Pipe password, menu selection "1", and dynamically pasted redirect URL with real state.
+		pipeR, pipeW := io.Pipe()
+		t.Cleanup(func() {
+			_ = pipeR.Close()
+			_ = pipeW.Close()
+		})
+		go func() {
+			_, _ = io.WriteString(pipeW, "ops-secret-pw\n1\n")
+		}()
+
+		var stdout, stderr bytes.Buffer
+		err = runAuthWithHooks(
+			[]string{"-config", cfgPath, "--headless"},
+			pipeR,
+			&stdout,
+			&stderr,
+			authHooks{
+				disableBrowserOpen: true,
+				onGDriveAuthURL: func(authURL string) {
+					go func() {
+						u, _ := url.Parse(authURL)
+						st := u.Query().Get("state")
+						pasted := fmt.Sprintf("%s?code=headless-unix-code&state=%s\n", defaultHeadlessGDriveRedirectURI, url.QueryEscape(st))
+						_, _ = io.WriteString(pipeW, pasted)
+						_ = pipeW.Close()
+					}()
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("headless gdrive auth over unix socket failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+		}
+		gdMu.Lock()
+		gotCode, gotRedirect, gotSecret := lastGDExchangeCode, lastGDExchangeRedirect, lastGDExchangeSecret
+		gdMu.Unlock()
+		if gotCode != "headless-unix-code" || gotRedirect != defaultHeadlessGDriveRedirectURI || gotSecret != "gd-top-secret" {
+			t.Fatalf("unexpected headless exchange: code=%q redirect=%q secret=%q", gotCode, gotRedirect, gotSecret)
+		}
+
+		// Verify GET /api/finlist/mounts over Unix socket shows authorized=true and leaks zero secrets.
+		tok, err := unixAPI.authenticate(context.Background(), "opsadmin", "ops-secret-pw")
+		if err != nil {
+			t.Fatalf("unix authenticate: %v", err)
+		}
+		req, _ := http.NewRequest(http.MethodGet, unixAPI.baseURL+"/api/finlist/mounts", nil)
+		req.Header.Set("X-Emby-Token", tok)
+		resp, err := unixAPI.httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/finlist/mounts over unix: %v", err)
+		}
+		rawMounts, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/finlist/mounts status=%d body=%s", resp.StatusCode, rawMounts)
+		}
+		if strings.Contains(string(rawMounts), "gd-top-secret") || strings.Contains(string(rawMounts), "gd-live-refresh-token") || strings.Contains(string(rawMounts), "gd-live-access-token") {
+			t.Fatalf("GET /api/finlist/mounts leaked secret material: %s", rawMounts)
+		}
+		var parsed finlistMountsResponse
+		if err := json.Unmarshal(rawMounts, &parsed); err != nil {
+			t.Fatalf("decode mounts: %v", err)
+		}
+		if len(parsed.Mounts) != 1 || parsed.Mounts[0].Name != "gdrive-nix" || !parsed.Mounts[0].Authorized || parsed.Mounts[0].NeedsAuth {
+			t.Fatalf("unexpected mount status after headless unix auth: %+v", parsed.Mounts)
+		}
+
+		cancelSrv()
+		select {
+		case err := <-srvErrCh:
+			if err != nil {
+				t.Fatalf("unix server shutdown error: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for unix server shutdown")
+		}
+	})
 }

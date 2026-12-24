@@ -189,6 +189,39 @@ libraries:
 	}
 }
 
+func TestParseDynamicOAuthMountsWithoutRefreshToken(t *testing.T) {
+	yamlCfg := `
+mounts:
+  - name: "od-dynamic"
+    mount_path: "/od"
+    type: "onedrive"
+    client_id: "od-client-id"
+  - name: "sp-dynamic"
+    mount_path: "/sp"
+    type: "onedrive"
+    client_id: "sp-client-id"
+    is_sharepoint: true
+    site_id: "site-abc"
+  - name: "gd-dynamic"
+    mount_path: "/gd"
+    type: "gdrive"
+    client_id: "gd-client-id"
+    client_secret: "gd-client-secret"
+`
+	cfg, err := Parse([]byte(yamlCfg))
+	if err != nil {
+		t.Fatalf("Parse dynamic OAuth mounts without refresh_token failed: %v", err)
+	}
+	if len(cfg.Mounts) != 3 {
+		t.Fatalf("expected 3 mounts, got %d", len(cfg.Mounts))
+	}
+	for _, m := range cfg.Mounts {
+		if m.RefreshToken != "" {
+			t.Fatalf("expected empty RefreshToken for %q, got %q", m.Name, m.RefreshToken)
+		}
+	}
+}
+
 func TestConfigValidationErrors(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -262,17 +295,6 @@ mounts:
 			wantErr: "requires client_id",
 		},
 		{
-			name: "onedrive missing refresh_token",
-			yaml: `
-mounts:
-  - name: "od"
-    mount_path: "/od"
-    type: "onedrive"
-    client_id: "cid"
-`,
-			wantErr: "requires refresh_token",
-		},
-		{
 			name: "onedrive sharepoint missing site_id",
 			yaml: `
 mounts:
@@ -280,13 +302,12 @@ mounts:
     mount_path: "/sp"
     type: "onedrive"
     client_id: "cid"
-    refresh_token: "rt"
     is_sharepoint: true
 `,
 			wantErr: "requires site_id",
 		},
 		{
-			name: "gdrive missing oauth credentials",
+			name: "gdrive missing client_secret",
 			yaml: `
 mounts:
   - name: "gd"
@@ -294,7 +315,18 @@ mounts:
     type: "gdrive"
     client_id: "cid"
 `,
-			wantErr: "requires client_id, client_secret, and refresh_token",
+			wantErr: "requires client_id and client_secret",
+		},
+		{
+			name: "gdrive missing client_id",
+			yaml: `
+mounts:
+  - name: "gd"
+    mount_path: "/gd"
+    type: "gdrive"
+    client_secret: "csec"
+`,
+			wantErr: "requires client_id and client_secret",
 		},
 		{
 			name: "alias missing targets",

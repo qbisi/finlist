@@ -1,14 +1,17 @@
 # finlist example configuration
 #
-# Secret interpolation:
+# Secret interpolation (NixOS / sops-nix friendly):
 #   Any ${ENV_VAR} placeholder is expanded from process environment variables
-#   at startup (for example via systemd EnvironmentFile on NixOS).
+#   at startup (for example via systemd EnvironmentFile / sops-nix).
 #
-# Read-only config & OAuth rotation (NixOS friendly):
-#   This file can live on a read-only filesystem (e.g. /nix/store). OneDrive
-#   rotates refresh_token on every refresh; finlist persists rotated tokens
-#   atomically into SQLite (<data_dir>/finlist.db -> oauth_tokens table),
-#   keyed by a hash of the initial refresh_token seed in this file.
+# Static credentials vs. rotating OAuth tokens:
+#   - Static app credentials (client_id, client_secret) belong in config.yaml
+#     via ${ENV_VAR} / sops-nix / systemd EnvironmentFile.
+#   - Rotating OAuth tokens (refresh_token, access_token) should NOT be placed
+#     in static config. finlist boots cleanly with unauthorized OAuth mounts;
+#     run `finlist auth` against the running service to interactively authorize
+#     each mount. Tokens are persisted exclusively by finlist.service in SQLite
+#     (<data_dir>/finlist.db -> oauth_tokens) and hot-activated without restart.
 
 server:
   # Listen address:
@@ -61,9 +64,10 @@ tmdb:
 # Strictly read-only virtual filesystem mounts (finlist never writes/modifies/deletes cloud files).
 mounts:
   # 1. OneDrive (Personal) — 302 Direct Play by default
-  # Obtain refresh_token once via:
-  #   finlist auth onedrive --client-id <CLIENT_ID>
-  # Runtime token refresh does NOT require redirect_uri.
+  # Keep only static client_id (and optional client_secret) here.
+  # Authorize interactively against the running server (Device Code Flow, no restart):
+  #   finlist auth --server https://finlist.yourdomain.com
+  #   finlist auth --server unix:///run/finlist/finlist.sock
   - name: "onedrive-personal"
     mount_path: "/od"
     type: "onedrive"
@@ -71,7 +75,6 @@ mounts:
     client_id: "${ONEDRIVE_CLIENT_ID}"
     # client_secret is optional for public clients / Device Code Flow.
     client_secret: "${ONEDRIVE_CLIENT_SECRET}"
-    refresh_token: "${ONEDRIVE_REFRESH_TOKEN}"
     root_path: "/Media"
     # Optional reverse proxy / Cloudflare Worker host to rewrite download URLs:
     # custom_host: "https://od-proxy.example.com"
@@ -90,15 +93,16 @@ mounts:
   #   site_id: "${SHAREPOINT_SITE_ID}"
   #   client_id: "${ONEDRIVE_CLIENT_ID}"
   #   client_secret: "${ONEDRIVE_CLIENT_SECRET}"
-  #   refresh_token: "${SHAREPOINT_REFRESH_TOKEN}"
   #   root_path: "/Media"
   #   cache_ttl: "5m"
   #   link_ttl: "35m"
   #   qps: 4
 
   # 2. Google Drive — transparent HTTP Range proxy (proxy: true is enforced automatically)
-  # Obtain refresh_token once via:
-  #   finlist auth gdrive --client-id <CLIENT_ID> --client-secret <CLIENT_SECRET>
+  # Keep only static client_id and client_secret here (via sops-nix / EnvironmentFile).
+  # Authorize interactively against the running server (client_secret stays server-side):
+  #   Local Mac/desktop: finlist auth --server https://finlist.yourdomain.com
+  #   Headless VPS:      finlist auth --server unix:///run/finlist/finlist.sock --headless
   # Tip: In Google Cloud Console -> OAuth consent screen, click "Publish App" (In production)
   # so refresh tokens do not expire after 7 days. No runtime redirect_uri is required.
   - name: "gdrive-main"
@@ -106,7 +110,6 @@ mounts:
     type: "gdrive"
     client_id: "${GDRIVE_CLIENT_ID}"
     client_secret: "${GDRIVE_CLIENT_SECRET}"
-    refresh_token: "${GDRIVE_REFRESH_TOKEN}"
     # Alternatively, use a Service Account JSON file instead of OAuth credentials:
     # service_account_file: "/run/secrets/gdrive-sa.json"
     root_folder_id: "root"

@@ -223,16 +223,13 @@ func (c *Config) Validate() error {
 			if m.ClientID == "" {
 				return fmt.Errorf("onedrive mount %q requires client_id", m.Name)
 			}
-			if m.RefreshToken == "" {
-				return fmt.Errorf("onedrive mount %q requires refresh_token", m.Name)
-			}
 			if m.IsSharePoint && m.SiteID == "" {
 				return fmt.Errorf("onedrive sharepoint mount %q requires site_id", m.Name)
 			}
 		case "gdrive":
 			if m.ServiceAccountFile == "" {
-				if m.ClientID == "" || m.ClientSecret == "" || m.RefreshToken == "" {
-					return fmt.Errorf("gdrive mount %q requires client_id, client_secret, and refresh_token (or service_account_file)", m.Name)
+				if m.ClientID == "" || m.ClientSecret == "" {
+					return fmt.Errorf("gdrive mount %q requires client_id and client_secret (or service_account_file)", m.Name)
 				}
 			}
 		case "alias":
