@@ -343,7 +343,7 @@ libraries:
 	if err := json.Unmarshal(raw, &sysInfo); err != nil {
 		t.Fatalf("decode System/Info/Public: %v", err)
 	}
-	if sysInfo.Version != "10.11.0" || sysInfo.ServerName != "finlist-e2e" || len(sysInfo.Id) != 32 {
+	if sysInfo.Version != "10.11.11" || sysInfo.ServerName != "finlist-e2e" || len(sysInfo.Id) != 32 {
 		t.Fatalf("unexpected System/Info/Public: %+v", sysInfo)
 	}
 
@@ -372,24 +372,60 @@ libraries:
 	}
 	token := authResp.AccessToken
 
-	// Step 3: Trigger manual scan via POST /api/finlist/scan
+	// Step 3a: Trigger manual scan via default async POST /api/finlist/scan -> 202 Accepted
 	resp, raw = doJSON(http.MethodPost, "/api/finlist/scan", token, nil, nil)
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("POST /api/finlist/scan: status %d body=%s", resp.StatusCode, raw)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/finlist/scan (default async): expected 202, got status %d body=%s", resp.StatusCode, raw)
 	}
-	var scanResp struct {
+	var asyncScanResp struct {
 		Status string `json:"status"`
-		Scan   struct {
-			ScannedFiles int      `json:"scanned_files"`
-			Added        int      `json:"added"`
-			Errors       []string `json:"errors"`
-		} `json:"scan"`
 	}
-	if err := json.Unmarshal(raw, &scanResp); err != nil {
-		t.Fatalf("decode scan response: %v", err)
+	if err := json.Unmarshal(raw, &asyncScanResp); err != nil || asyncScanResp.Status != "started" {
+		t.Fatalf("unexpected async scan response: %s (err=%v)", raw, err)
 	}
-	if scanResp.Scan.ScannedFiles != 3 || scanResp.Scan.Added != 3 || len(scanResp.Scan.Errors) != 0 {
-		t.Fatalf("unexpected scan summary: %+v (raw=%s)", scanResp, raw)
+
+	// Poll GET /api/finlist/scan/status until async scan finishes.
+	type scanStatusDTO struct {
+		Running      bool      `json:"running"`
+		FinishedAt   time.Time `json:"finished_at"`
+		ScannedFiles int       `json:"scanned_files"`
+		Added        int       `json:"added"`
+		Skipped      int       `json:"skipped"`
+		Errors       []string  `json:"errors"`
+	}
+	var asyncStatus scanStatusDTO
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		stResp, stRaw := doJSON(http.MethodGet, "/api/finlist/scan/status", token, nil, nil)
+		if stResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/finlist/scan/status: status %d body=%s", stResp.StatusCode, stRaw)
+		}
+		if err := json.Unmarshal(stRaw, &asyncStatus); err != nil {
+			t.Fatalf("decode scan status: %v", err)
+		}
+		if !asyncStatus.Running && !asyncStatus.FinishedAt.IsZero() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if asyncStatus.Running || asyncStatus.FinishedAt.IsZero() || asyncStatus.ScannedFiles != 3 || asyncStatus.Added != 3 || len(asyncStatus.Errors) != 0 {
+		t.Fatalf("unexpected async scan summary: %+v", asyncStatus)
+	}
+
+	// Step 3b: Trigger explicit synchronous incremental rescan via POST /api/finlist/scan?sync=true -> 200 OK
+	resp, raw = doJSON(http.MethodPost, "/api/finlist/scan?sync=true", token, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/finlist/scan?sync=true: expected 200, got status %d body=%s", resp.StatusCode, raw)
+	}
+	var syncScanResp struct {
+		Status string        `json:"status"`
+		Scan   scanStatusDTO `json:"scan"`
+	}
+	if err := json.Unmarshal(raw, &syncScanResp); err != nil {
+		t.Fatalf("decode sync scan response: %v", err)
+	}
+	if syncScanResp.Status != "completed" || syncScanResp.Scan.ScannedFiles != 3 || syncScanResp.Scan.Skipped != 3 || syncScanResp.Scan.Added != 0 || len(syncScanResp.Scan.Errors) != 0 {
+		t.Fatalf("unexpected sync scan summary: %+v (raw=%s)", syncScanResp, raw)
 	}
 
 	// Step 4: GET /UserViews

@@ -246,13 +246,16 @@ func TestMatchSidecarsMovieDir(t *testing.T) {
 		"Inception.2010.DirectorCut.ja.ssa",
 		"Inception.2010.unsupported.sub",       // unsupported ext
 		"Inception.2010.a.b.c.srt",             // >2 qualifiers -> rejected
+		"Inception.2010.jpg",                   // bare <stem>.jpg -> Primary
+		"Inception.2010-art.jpg",               // per-video -art -> Backdrop
 		"Inception.2010-thumb.jpg",             // per-video thumb
-		"Inception.2010-poster.jpg",            // per-video poster
+		"Inception.2010-poster.jpg",            // per-video poster (higher priority than bare <stem>.jpg)
 		"poster.jpg",
 		"folder.jpg",
 		"cover.png",
 		"fanart.jpg",
 		"backdrop.jpg",
+		"art.jpg",
 		"fanart1.jpg",
 		"thumb.jpg",
 		"logo.png",
@@ -304,12 +307,25 @@ func TestMatchSidecarsMovieDir(t *testing.T) {
 		t.Errorf("unexpected DirectorCut subtitles: %+v", dc.Subtitles)
 	}
 
-	// Per-video images.
-	if len(main.Images) != 2 {
-		t.Fatalf("len(main.Images) = %d, want 2: %+v", len(main.Images), main.Images)
+	// Per-video images: Backdrop (-art), Primary (-poster > bare <stem>.jpg), Thumb (-thumb).
+	if len(main.Images) != 4 {
+		t.Fatalf("len(main.Images) = %d, want 4: %+v", len(main.Images), main.Images)
+	}
+	mainByType := make(map[string][]MatchedImage)
+	for _, img := range main.Images {
+		mainByType[img.ImageType] = append(mainByType[img.ImageType], img)
+	}
+	if len(mainByType["Backdrop"]) != 1 || mainByType["Backdrop"][0].FileName != "Inception.2010-art.jpg" || mainByType["Backdrop"][0].ImageIndex != 0 {
+		t.Errorf("unexpected per-video Backdrop images: %+v", mainByType["Backdrop"])
+	}
+	if len(mainByType["Primary"]) != 2 || mainByType["Primary"][0].FileName != "Inception.2010-poster.jpg" || mainByType["Primary"][1].FileName != "Inception.2010.jpg" {
+		t.Errorf("unexpected per-video Primary images (want -poster before bare <stem>.jpg): %+v", mainByType["Primary"])
+	}
+	if len(mainByType["Thumb"]) != 1 || mainByType["Thumb"][0].FileName != "Inception.2010-thumb.jpg" {
+		t.Errorf("unexpected per-video Thumb images: %+v", mainByType["Thumb"])
 	}
 
-	// Directory images should cover Primary (poster/folder/cover), Backdrop (fanart/backdrop/fanart1),
+	// Directory images should cover Primary (poster/folder/cover), Backdrop (fanart/backdrop/art/fanart1),
 	// Thumb, Logo (clearlogo/logo), Banner.
 	imgTypes := make(map[string][]MatchedImage)
 	for _, img := range got.DirImages {
@@ -318,7 +334,11 @@ func TestMatchSidecarsMovieDir(t *testing.T) {
 	if len(imgTypes["Primary"]) != 3 || imgTypes["Primary"][0].FileName != "poster.jpg" {
 		t.Errorf("unexpected Primary dir images: %+v", imgTypes["Primary"])
 	}
-	if len(imgTypes["Backdrop"]) != 3 || imgTypes["Backdrop"][2].ImageIndex != 1 {
+	if len(imgTypes["Backdrop"]) != 4 ||
+		imgTypes["Backdrop"][0].FileName != "fanart.jpg" ||
+		imgTypes["Backdrop"][1].FileName != "backdrop.jpg" ||
+		imgTypes["Backdrop"][2].FileName != "art.jpg" ||
+		imgTypes["Backdrop"][3].ImageIndex != 1 {
 		t.Errorf("unexpected Backdrop dir images: %+v", imgTypes["Backdrop"])
 	}
 	if len(imgTypes["Logo"]) != 2 || imgTypes["Logo"][0].FileName != "clearlogo.png" {
@@ -329,6 +349,72 @@ func TestMatchSidecarsMovieDir(t *testing.T) {
 	}
 	if len(imgTypes["Banner"]) != 1 || imgTypes["Banner"][0].FileName != "banner.jpg" {
 		t.Errorf("unexpected Banner dir images: %+v", imgTypes["Banner"])
+	}
+}
+
+func TestMatchSidecarsStemPrimaryAndArtBackdrop(t *testing.T) {
+	// Flat cloud movie folder layout: <stem>.mp4 + <stem>.jpg (Primary) + <stem>-art.jpg (Backdrop).
+	videos := []string{
+		"Dune.2021.mp4",
+		"Mozart.1984.mkv",
+	}
+	allFiles := []string{
+		"Dune.2021.mp4",
+		"Dune.2021.jpg",
+		"Dune.2021-art.jpg",
+		"Dune.2021-landscape.png",
+		"Mozart.1984.mkv",
+		"Mozart.1984.jpg",
+		"Mozart.1984-art.jpg",
+		"Mozart.1984-fanart.jpg",
+		"art.jpg",
+	}
+
+	got := MatchSidecars(videos, allFiles)
+
+	dune := got.Videos["Dune.2021.mp4"]
+	if dune == nil || len(dune.Images) != 3 {
+		t.Fatalf("expected 3 images for Dune.2021.mp4, got %+v", dune)
+	}
+	if dune.Images[0].ImageType != "Backdrop" || dune.Images[0].ImageIndex != 0 || dune.Images[0].FileName != "Dune.2021-art.jpg" {
+		t.Errorf("expected Dune.2021-art.jpg as Backdrop/0, got %+v", dune.Images[0])
+	}
+	if dune.Images[1].ImageType != "Primary" || dune.Images[1].ImageIndex != 0 || dune.Images[1].FileName != "Dune.2021.jpg" {
+		t.Errorf("expected Dune.2021.jpg as Primary/0, got %+v", dune.Images[1])
+	}
+	if dune.Images[2].ImageType != "Thumb" || dune.Images[2].ImageIndex != 0 || dune.Images[2].FileName != "Dune.2021-landscape.png" {
+		t.Errorf("expected Dune.2021-landscape.png as Thumb/0, got %+v", dune.Images[2])
+	}
+
+	// When both -fanart and -art exist, -fanart ranks ahead of -art for Backdrop index 0.
+	mozart := got.Videos["Mozart.1984.mkv"]
+	if mozart == nil || len(mozart.Images) != 3 {
+		t.Fatalf("expected 3 images for Mozart.1984.mkv, got %+v", mozart)
+	}
+	if mozart.Images[0].ImageType != "Backdrop" || mozart.Images[0].FileName != "Mozart.1984-fanart.jpg" ||
+		mozart.Images[1].ImageType != "Backdrop" || mozart.Images[1].FileName != "Mozart.1984-art.jpg" {
+		t.Errorf("expected -fanart ranked before -art for Backdrop/0, got %+v", mozart.Images)
+	}
+	if mozart.Images[2].ImageType != "Primary" || mozart.Images[2].FileName != "Mozart.1984.jpg" {
+		t.Errorf("expected Mozart.1984.jpg as Primary/0, got %+v", mozart.Images[2])
+	}
+
+	// Dir-level art.jpg -> Backdrop/0.
+	if len(got.DirImages) != 1 || got.DirImages[0].ImageType != "Backdrop" || got.DirImages[0].ImageIndex != 0 || got.DirImages[0].FileName != "art.jpg" {
+		t.Errorf("expected dir-level art.jpg as Backdrop/0, got %+v", got.DirImages)
+	}
+
+	// Episode bare <stem>.jpg -> Primary (not Thumb).
+	epSet := MatchSidecars([]string{"Show.S01E01.mkv"}, []string{"Show.S01E01.mkv", "Show.S01E01.jpg", "Show.S01E01-art.jpg"})
+	ep := epSet.Videos["Show.S01E01.mkv"]
+	if ep == nil || len(ep.Images) != 2 {
+		t.Fatalf("expected 2 episode images, got %+v", ep)
+	}
+	if ep.Images[0].ImageType != "Backdrop" || ep.Images[0].FileName != "Show.S01E01-art.jpg" {
+		t.Errorf("expected episode -art.jpg as Backdrop, got %+v", ep.Images[0])
+	}
+	if ep.Images[1].ImageType != "Primary" || ep.Images[1].FileName != "Show.S01E01.jpg" {
+		t.Errorf("expected episode bare <stem>.jpg as Primary, got %+v", ep.Images[1])
 	}
 }
 

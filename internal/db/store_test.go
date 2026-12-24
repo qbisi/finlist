@@ -276,9 +276,10 @@ func TestLibrariesSyncAndPreserveItems(t *testing.T) {
 		t.Fatalf("UpsertItem: %v", err)
 	}
 
-	// Re-sync with updated VFS paths; existing item must NOT be cascade-deleted.
+	// Re-sync both libraries with updated VFS paths; existing item must NOT be cascade-deleted.
 	synced2, err := store.SyncLibraries(ctx, []Library{
 		{Name: "Movies", CollectionType: "movies", VFSPaths: []string{"/od/movies", "/gd/movies"}},
+		{Name: "TV Shows", CollectionType: "tvshows", VFSPaths: []string{"/gd/tv"}},
 	})
 	if err != nil {
 		t.Fatalf("SyncLibraries resync: %v", err)
@@ -298,6 +299,81 @@ func TestLibrariesSyncAndPreserveItems(t *testing.T) {
 	libs, err := store.ListLibraries(ctx)
 	if err != nil || len(libs) != 2 {
 		t.Fatalf("ListLibraries: len=%d err=%v", len(libs), err)
+	}
+}
+
+func TestSyncLibrariesPrunesRemovedAndRenamed(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	initial, err := store.SyncLibraries(ctx, []Library{
+		{Name: "Test189", CollectionType: "movies", VFSPaths: []string{"/189/test"}},
+		{Name: "TV Shows", CollectionType: "tvshows", VFSPaths: []string{"/189/tv"}},
+	})
+	if err != nil {
+		t.Fatalf("SyncLibraries initial: %v", err)
+	}
+	oldLibID := initial[0].ID
+	tvLibID := initial[1].ID
+
+	staleMovieID := DeterministicID("item", "/189/test/old.mp4")
+	keptSeriesID := DeterministicID("item", "/189/tv/show")
+	if err := store.UpsertItem(ctx, Item{
+		ID: staleMovieID, LibraryID: oldLibID, ParentID: oldLibID, Type: "Movie", Name: "Old Movie",
+	}); err != nil {
+		t.Fatalf("UpsertItem staleMovie: %v", err)
+	}
+	if err := store.UpsertMediaFile(ctx, MediaFile{
+		ItemID: staleMovieID, VFSPath: "/189/test/old.mp4", Fingerprint: "fp-old", Container: "mp4",
+	}); err != nil {
+		t.Fatalf("UpsertMediaFile staleMovie: %v", err)
+	}
+	if err := store.UpsertItem(ctx, Item{
+		ID: keptSeriesID, LibraryID: tvLibID, ParentID: tvLibID, Type: "Series", Name: "Kept Show",
+	}); err != nil {
+		t.Fatalf("UpsertItem keptSeries: %v", err)
+	}
+
+	// Replace Test189 with Movies while keeping TV Shows -> Test189 and its items must be pruned cleanly.
+	updated, err := store.SyncLibraries(ctx, []Library{
+		{Name: "Movies", CollectionType: "movies", VFSPaths: []string{"/189/movies"}},
+		{Name: "TV Shows", CollectionType: "tvshows", VFSPaths: []string{"/189/tv"}},
+	})
+	if err != nil {
+		t.Fatalf("SyncLibraries replace: %v", err)
+	}
+	if len(updated) != 2 {
+		t.Fatalf("expected 2 synced libraries, got %d", len(updated))
+	}
+
+	libs, err := store.ListLibraries(ctx)
+	if err != nil {
+		t.Fatalf("ListLibraries: %v", err)
+	}
+	if len(libs) != 2 {
+		t.Fatalf("expected 2 libraries after pruning Test189, got %+v", libs)
+	}
+	if _, err := store.GetLibrary(ctx, oldLibID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected removed library Test189 (%s) to be pruned, got err=%v", oldLibID, err)
+	}
+	if _, err := store.GetItem(ctx, staleMovieID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected stale movie under removed library to cascade-delete, got err=%v", err)
+	}
+	if _, err := store.GetMediaFile(ctx, staleMovieID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected stale media_file under removed library to cascade-delete, got err=%v", err)
+	}
+	// Retained TV Shows library and its item must remain intact.
+	if _, err := store.GetItem(ctx, keptSeriesID); err != nil {
+		t.Fatalf("expected retained library item to survive pruning, got err=%v", err)
+	}
+
+	// Syncing empty slice prunes all remaining libraries.
+	if _, err := store.SyncLibraries(ctx, nil); err != nil {
+		t.Fatalf("SyncLibraries empty: %v", err)
+	}
+	libsAfterEmpty, err := store.ListLibraries(ctx)
+	if err != nil || len(libsAfterEmpty) != 0 {
+		t.Fatalf("expected 0 libraries after empty sync, got %+v err=%v", libsAfterEmpty, err)
 	}
 }
 

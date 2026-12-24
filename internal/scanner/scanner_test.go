@@ -924,3 +924,89 @@ func TestScannerTVNFOFirstAndLocalArtwork(t *testing.T) {
 		t.Fatalf("expected ep2 TMDB still as Primary, got %+v err=%v", ep2Img, err)
 	}
 }
+
+func TestScannerFlatMovieSidecarPrimaryAndArtBackdrop(t *testing.T) {
+	requireFFmpegAndFFprobe(t)
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	moviesRoot := filepath.Join(tmpDir, "movies")
+	cacheDir := filepath.Join(tmpDir, "cache")
+
+	// Flat cloud movie folder with two movies:
+	// - Movie A has <stem>.jpg (Primary) and <stem>-art.jpg (Backdrop/0).
+	// - Movie B has <stem>.jpg (Primary), <stem>-fanart.jpg (Backdrop/0), and <stem>-art.jpg (lower priority).
+	generateTestVideo(t, filepath.Join(moviesRoot, "Alpha (2024).mp4"))
+	writeTestFile(t, filepath.Join(moviesRoot, "Alpha (2024).jpg"), generateTestJPEG(t, 200, 300, color.RGBA{R: 20, G: 80, B: 160, A: 255}))
+	writeTestFile(t, filepath.Join(moviesRoot, "Alpha (2024)-art.jpg"), generateTestJPEG(t, 320, 180, color.RGBA{R: 160, G: 40, B: 20, A: 255}))
+
+	generateTestVideo(t, filepath.Join(moviesRoot, "Beta (2024).mp4"))
+	writeTestFile(t, filepath.Join(moviesRoot, "Beta (2024).jpg"), generateTestJPEG(t, 200, 300, color.RGBA{R: 30, G: 90, B: 170, A: 255}))
+	writeTestFile(t, filepath.Join(moviesRoot, "Beta (2024)-fanart.jpg"), generateTestJPEG(t, 320, 180, color.RGBA{R: 10, G: 140, B: 60, A: 255}))
+	writeTestFile(t, filepath.Join(moviesRoot, "Beta (2024)-art.jpg"), generateTestJPEG(t, 320, 180, color.RGBA{R: 180, G: 120, B: 30, A: 255}))
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			CacheDir:    cacheDir,
+			FFprobePath: "ffprobe",
+		},
+		Mounts: []config.MountConfig{
+			{Name: "movies", MountPath: "/movies", Type: "local", RootDir: moviesRoot},
+		},
+		Libraries: []config.LibraryConfig{
+			{Name: "Movies", Type: "movies", Paths: []string{"/movies"}, ScanConcurrency: 2},
+		},
+	}
+
+	store, err := db.Open(filepath.Join(tmpDir, "finlist.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	vfsMgr, err := vfs.New(cfg.Mounts, nil)
+	if err != nil {
+		t.Fatalf("vfs.New: %v", err)
+	}
+	imgCache, err := metadata.NewImageCache(cacheDir, "", nil)
+	if err != nil {
+		t.Fatalf("NewImageCache: %v", err)
+	}
+
+	sc := New(cfg, store, vfsMgr, nil, imgCache, discardLogger())
+	if err := sc.ScanAll(ctx); err != nil {
+		t.Fatalf("ScanAll: %v", err)
+	}
+
+	items, total, err := store.QueryItems(ctx, db.ItemFilter{IncludeTypes: []string{"Movie"}, SortBy: "SortName"})
+	if err != nil || total != 2 || len(items) != 2 {
+		t.Fatalf("QueryItems movies: total=%d len=%d err=%v", total, len(items), err)
+	}
+
+	// Movie A: Primary = Alpha (2024).jpg, Backdrop/0 = Alpha (2024)-art.jpg, NO Thumb.
+	alphaImgs, err := store.ListImages(ctx, items[0].ID)
+	if err != nil || len(alphaImgs) != 2 {
+		t.Fatalf("expected 2 images for Alpha, got %+v err=%v", alphaImgs, err)
+	}
+	alphaPrimary, err := store.GetImage(ctx, items[0].ID, "Primary", 0)
+	if err != nil || !strings.HasSuffix(alphaPrimary.SourceRef, "/Alpha (2024).jpg") {
+		t.Fatalf("expected Alpha Primary from <stem>.jpg, got %+v err=%v", alphaPrimary, err)
+	}
+	alphaBackdrop, err := store.GetImage(ctx, items[0].ID, "Backdrop", 0)
+	if err != nil || !strings.HasSuffix(alphaBackdrop.SourceRef, "/Alpha (2024)-art.jpg") {
+		t.Fatalf("expected Alpha Backdrop/0 from <stem>-art.jpg, got %+v err=%v", alphaBackdrop, err)
+	}
+	if _, err := store.GetImage(ctx, items[0].ID, "Thumb", 0); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("expected no Thumb for bare <stem>.jpg, got err=%v", err)
+	}
+
+	// Movie B: Primary = Beta (2024).jpg, Backdrop/0 = Beta (2024)-fanart.jpg (wins over -art).
+	betaPrimary, err := store.GetImage(ctx, items[1].ID, "Primary", 0)
+	if err != nil || !strings.HasSuffix(betaPrimary.SourceRef, "/Beta (2024).jpg") {
+		t.Fatalf("expected Beta Primary from <stem>.jpg, got %+v err=%v", betaPrimary, err)
+	}
+	betaBackdrop, err := store.GetImage(ctx, items[1].ID, "Backdrop", 0)
+	if err != nil || !strings.HasSuffix(betaBackdrop.SourceRef, "/Beta (2024)-fanart.jpg") {
+		t.Fatalf("expected Beta Backdrop/0 from -fanart.jpg over -art.jpg, got %+v err=%v", betaBackdrop, err)
+	}
+}

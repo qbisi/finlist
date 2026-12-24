@@ -300,16 +300,20 @@ func (s *Store) SaveOAuthToken(ctx context.Context, tok OAuthToken) error {
 // ---------------------------------------------------------------------------
 
 // SyncLibraries upserts configured libraries with deterministic IDs derived
-// from library name when ID is empty, preserving existing items and user data.
+// from library name when ID is empty, preserving existing items and user data
+// for retained libraries while pruning any libraries removed from configuration
+// (cascading cleanly to stale items).
 func (s *Store) SyncLibraries(ctx context.Context, libs []Library) ([]Library, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin sync libraries tx: %w", err)
+	type preparedLib struct {
+		lib       Library
+		pathsJSON string
 	}
-	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().UTC()
-	out := make([]Library, 0, len(libs))
+	prepared := make([]preparedLib, 0, len(libs))
+	keepIDs := make([]string, 0, len(libs))
+	seenIDs := make(map[string]struct{}, len(libs))
+
 	for _, lib := range libs {
 		lib.Name = strings.TrimSpace(lib.Name)
 		if lib.Name == "" {
@@ -327,11 +331,42 @@ func (s *Store) SyncLibraries(ctx context.Context, libs []Library) ([]Library, e
 		if err != nil {
 			return nil, fmt.Errorf("marshal library paths: %w", err)
 		}
-		created := lib.CreatedAt
-		if created.IsZero() {
-			created = now
+		if lib.CreatedAt.IsZero() {
+			lib.CreatedAt = now
 		}
+		prepared = append(prepared, preparedLib{lib: lib, pathsJSON: string(pathsJSON)})
+		if _, dup := seenIDs[lib.ID]; !dup {
+			seenIDs[lib.ID] = struct{}{}
+			keepIDs = append(keepIDs, lib.ID)
+		}
+	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin sync libraries tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(keepIDs) == 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM libraries`); err != nil {
+			return nil, fmt.Errorf("prune removed libraries: %w", err)
+		}
+	} else {
+		args := make([]any, len(keepIDs))
+		for i, id := range keepIDs {
+			args[i] = id
+		}
+		if _, err := tx.ExecContext(ctx,
+			fmt.Sprintf(`DELETE FROM libraries WHERE id NOT IN (%s)`, placeholders(len(keepIDs))),
+			args...,
+		); err != nil {
+			return nil, fmt.Errorf("prune removed libraries: %w", err)
+		}
+	}
+
+	out := make([]Library, 0, len(prepared))
+	for _, p := range prepared {
+		lib := p.lib
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO libraries(id, name, collection_type, vfs_paths_json, created_at)
 			VALUES(?, ?, ?, ?, ?)
@@ -339,7 +374,7 @@ func (s *Store) SyncLibraries(ctx context.Context, libs []Library) ([]Library, e
 				name=excluded.name,
 				collection_type=excluded.collection_type,
 				vfs_paths_json=excluded.vfs_paths_json`,
-			lib.ID, lib.Name, lib.CollectionType, string(pathsJSON), formatTime(created),
+			lib.ID, lib.Name, lib.CollectionType, p.pathsJSON, formatTime(lib.CreatedAt),
 		); err != nil {
 			return nil, fmt.Errorf("upsert library %q: %w", lib.Name, err)
 		}

@@ -552,7 +552,7 @@ func TestEndToEndJellyfinContract(t *testing.T) {
 	}
 	var pubInfo PublicSystemInfo
 	rawPub := decodeJSON(resp, &pubInfo)
-	if pubInfo.Version != "10.11.0" || pubInfo.ProductName != "Jellyfin Server" || !pubInfo.StartupWizardCompleted || len(pubInfo.Id) != 32 {
+	if pubInfo.Version != "10.11.11" || pubInfo.ProductName != "Jellyfin Server" || !pubInfo.StartupWizardCompleted || len(pubInfo.Id) != 32 {
 		t.Fatalf("unexpected PublicSystemInfo: %+v (raw=%s)", pubInfo, string(rawPub))
 	}
 	if strings.Contains(string(rawPub), ":null") {
@@ -1094,42 +1094,73 @@ func TestEndToEndJellyfinContract(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Admin scan triggers LibraryChanged over WS
+	// Default admin scan is non-blocking async (202 Accepted) and triggers LibraryChanged over WS.
 	resp = doReq(http.MethodPost, "/api/finlist/scan", nil, authHdr)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/finlist/scan (default async) status = %d, want 202", resp.StatusCode)
+	}
+	var asyncScanBody map[string]any
+	decodeJSON(resp, &asyncScanBody)
+	if asyncScanBody["status"] != "started" {
+		t.Fatalf("expected status=started for async scan, got %+v", asyncScanBody)
+	}
+	if msg := readWSMsg(); msg.MessageType != "LibraryChanged" {
+		t.Fatalf("expected LibraryChanged WS event after async scan, got %+v", msg)
+	}
+
+	// Explicit ?sync=true blocks and returns 200 OK with completed summary + WS LibraryChanged.
+	resp = doReq(http.MethodPost, "/api/finlist/scan?sync=true", nil, authHdr)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /api/finlist/scan status = %d", resp.StatusCode)
+		t.Fatalf("POST /api/finlist/scan?sync=true status = %d, want 200", resp.StatusCode)
+	}
+	var syncScanBody map[string]any
+	decodeJSON(resp, &syncScanBody)
+	if syncScanBody["status"] != "completed" {
+		t.Fatalf("expected status=completed for sync scan, got %+v", syncScanBody)
+	}
+	if msg := readWSMsg(); msg.MessageType != "LibraryChanged" {
+		t.Fatalf("expected LibraryChanged WS event after sync scan, got %+v", msg)
+	}
+
+	// Explicit ?async=false also runs synchronously (200 OK).
+	resp = doReq(http.MethodPost, "/api/finlist/scan?async=false", nil, authHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/finlist/scan?async=false status = %d, want 200", resp.StatusCode)
 	}
 	_ = resp.Body.Close()
 	if msg := readWSMsg(); msg.MessageType != "LibraryChanged" {
-		t.Fatalf("expected LibraryChanged WS event after scan, got %+v", msg)
+		t.Fatalf("expected LibraryChanged WS event after async=false scan, got %+v", msg)
 	}
 
-	// Concurrent scan -> 409 Conflict
+	// Concurrent scan -> 409 Conflict (while default async scan is running, both async and ?sync=true return 409).
 	scanner.mu.Lock()
 	scanner.blockCh = make(chan struct{})
 	scanner.startedCh = make(chan struct{}, 1)
 	scanner.mu.Unlock()
 
-	scan1Done := make(chan int, 1)
-	go func() {
-		r1 := doReq(http.MethodPost, "/api/finlist/scan", nil, authHdr)
-		code := r1.StatusCode
-		_ = r1.Body.Close()
-		scan1Done <- code
-	}()
+	resp = doReq(http.MethodPost, "/api/finlist/scan", nil, authHdr)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for blocking async scan, got %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
 	<-scanner.startedCh
 
 	resp = doReq(http.MethodPost, "/api/finlist/scan", nil, authHdr)
 	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict while scan running, got %d", resp.StatusCode)
+		t.Fatalf("expected 409 Conflict for concurrent default scan, got %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	resp = doReq(http.MethodPost, "/api/finlist/scan?sync=true", nil, authHdr)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for concurrent ?sync=true scan, got %d", resp.StatusCode)
 	}
 	_ = resp.Body.Close()
 
 	close(scanner.blockCh)
-	if code := <-scan1Done; code != http.StatusOK {
-		t.Fatalf("expected first scan to finish with 200, got %d", code)
+	if msg := readWSMsg(); msg.MessageType != "LibraryChanged" {
+		t.Fatalf("expected LibraryChanged WS event after unblocked async scan, got %+v", msg)
 	}
-	_ = readWSMsg() // consume LibraryChanged
 
 	scanner.mu.Lock()
 	scanner.blockCh = nil

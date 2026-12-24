@@ -66,7 +66,12 @@ func (s *Server) handleAdminScan(w http.ResponseWriter, r *http.Request) {
 		libraryID = db.NormalizeID(req.LibIDAlt)
 	}
 
-	asyncMode, _ := queryBool(r, "async")
+	asyncMode := true
+	if syncFlag, ok := queryBool(r, "sync"); ok && syncFlag {
+		asyncMode = false
+	} else if asyncFlag, ok := queryBool(r, "async"); ok {
+		asyncMode = asyncFlag
+	}
 
 	if !s.scanRunning.CompareAndSwap(false, true) {
 		writeError(w, http.StatusConflict, "A library scan is already in progress")
@@ -77,13 +82,22 @@ func (s *Server) handleAdminScan(w http.ResponseWriter, r *http.Request) {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			defer s.scanRunning.Store(false)
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					s.scanRunning.Store(false)
+				}
+			}
+			defer release()
+
 			var err error
 			if libraryID != "" {
 				err = s.scanner.ScanLibrary(s.bgCtx, libraryID)
 			} else {
 				err = s.scanner.ScanAll(s.bgCtx)
 			}
+			release()
 			if err != nil {
 				s.logger.Warn("async manual scan failed", "library_id", libraryID, "error", err)
 				return
@@ -133,8 +147,18 @@ func (s *Server) handleLibraryRefresh(w http.ResponseWriter, r *http.Request) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer s.scanRunning.Store(false)
-		if err := s.scanner.ScanAll(s.bgCtx); err != nil {
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				s.scanRunning.Store(false)
+			}
+		}
+		defer release()
+
+		err := s.scanner.ScanAll(s.bgCtx)
+		release()
+		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				s.logger.Warn("library refresh scan failed", "error", err)
 			}

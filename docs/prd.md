@@ -142,7 +142,7 @@ flowchart TD
 ### M4. Jellyfin 10.11 兼容协议层
 
 #### 通用约定
-- **版本声明**：`/System/Info/Public` 返回 `Version: "10.11.0"`（满足 Findroid v1.x 与 `@jellyfin/sdk@0.13.0` 的最低版本校验）。
+- **版本声明**：`/System/Info/Public` 返回 `Version: "10.11.11"`（满足 Findroid v1.x 与 `@jellyfin/sdk@0.13.0` 的最低版本校验）。
 - **序列化**：JSON 字段 PascalCase、字符串枚举、省略 `null`、GUID 输出 32 位小写无连字符十六进制（输入兼容带连字符 UUID）。
 - **鉴权**：按序解析 `Authorization: MediaBrowser Token="..."`、`X-Emby-Authorization`、`X-Emby-Token`、`X-MediaBrowser-Token`、`ApiKey` / `api_key` 查询参数。
 - **路由双兼容**：所有现代 10.9+ 扁平路由同时挂载 `/Users/{userId}/...` 兼容别名。

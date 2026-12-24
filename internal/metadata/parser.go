@@ -132,8 +132,8 @@ var (
 	reSpecialsDir = regexp.MustCompile(`(?i)^(?:specials?|sp|sps|ova|extras?)$`)
 
 	// Season-specific image filenames in a series root directory.
-	reSeasonImage         = regexp.MustCompile(`(?i)^season[\s._\-]*(\d{1,3})-(poster|fanart|backdrop|banner|thumb|landscape)(\d*)$`)
-	reSeasonSpecialsImage = regexp.MustCompile(`(?i)^season[\s._\-]*specials?-(poster|fanart|backdrop|banner|thumb|landscape)(\d*)$`)
+	reSeasonImage         = regexp.MustCompile(`(?i)^season[\s._\-]*(\d{1,3})-(poster|fanart|backdrop|art|banner|thumb|landscape)(\d*)$`)
+	reSeasonSpecialsImage = regexp.MustCompile(`(?i)^season[\s._\-]*specials?-(poster|fanart|backdrop|art|banner|thumb|landscape)(\d*)$`)
 
 	// Generic filenames / bucket directories that should not override a real title.
 	genericFileStems = map[string]bool{
@@ -494,7 +494,7 @@ func matchVideoImage(fileName, lowerStem, videoLowerStem string) (MatchedImage, 
 	if suffix == "" {
 		return MatchedImage{
 			FileName:     fileName,
-			ImageType:    "Thumb",
+			ImageType:    "Primary",
 			ImageIndex:   0,
 			SeasonNumber: -1,
 		}, true
@@ -564,7 +564,7 @@ func classifyImageTag(tag string) (imageType string, index int, ok bool) {
 	switch tag {
 	case "poster", "folder", "cover":
 		return "Primary", 0, true
-	case "fanart", "backdrop":
+	case "fanart", "backdrop", "art":
 		return "Backdrop", 0, true
 	case "thumb", "landscape":
 		return "Thumb", 0, true
@@ -577,6 +577,9 @@ func classifyImageTag(tag string) (imageType string, index int, ok bool) {
 		return "Backdrop", n, true
 	}
 	if n, matched := parsePositiveNumericSuffix(tag, "backdrop"); matched {
+		return "Backdrop", n, true
+	}
+	if n, matched := parsePositiveNumericSuffix(tag, "art"); matched {
 		return "Backdrop", n, true
 	}
 	return "", 0, false
@@ -597,28 +600,34 @@ func parsePositiveNumericSuffix(value, prefix string) (int, bool) {
 	return n, true
 }
 
+func hasImageTagSuffix(stem, tag string) bool {
+	return stem == tag || strings.HasSuffix(stem, "-"+tag)
+}
+
 func imagePriorityRank(img MatchedImage) int {
 	base := strings.ToLower(path.Base(img.FileName))
 	stem := strings.TrimSuffix(base, path.Ext(base))
-	// Prefer canonical names (poster > folder > cover, clearlogo > logo, fanart > backdrop).
+	// Prefer canonical names (poster > folder > cover > bare <stem>, clearlogo > logo, fanart > backdrop > art).
 	switch {
-	case strings.HasSuffix(stem, "poster"):
+	case hasImageTagSuffix(stem, "poster"):
 		return 0
-	case strings.HasSuffix(stem, "folder"):
+	case hasImageTagSuffix(stem, "folder"):
 		return 1
-	case strings.HasSuffix(stem, "cover"):
+	case hasImageTagSuffix(stem, "cover"):
 		return 2
-	case strings.HasSuffix(stem, "clearlogo"):
+	case hasImageTagSuffix(stem, "clearlogo"):
 		return 0
-	case strings.HasSuffix(stem, "logo"):
+	case hasImageTagSuffix(stem, "logo"):
 		return 1
-	case strings.HasSuffix(stem, "fanart"):
+	case hasImageTagSuffix(stem, "fanart"):
 		return 0
-	case strings.HasSuffix(stem, "backdrop"):
+	case hasImageTagSuffix(stem, "backdrop"):
 		return 1
-	case strings.HasSuffix(stem, "thumb"):
+	case hasImageTagSuffix(stem, "art"):
+		return 2
+	case hasImageTagSuffix(stem, "thumb"):
 		return 0
-	case strings.HasSuffix(stem, "landscape"):
+	case hasImageTagSuffix(stem, "landscape"):
 		return 1
 	default:
 		return 5
