@@ -173,9 +173,9 @@ flowchart TD
   - `auth`: 个人用户名 + 密码哈希（或初始密码环境变量）；
   - `tmdb`: `api_key`（环境变量注入）、`language: zh-CN`、`proxy`（可选）；
   - `mounts`: `onedrive` / `gdrive` / `alias` / `local` 挂载定义；
-  - `libraries`: 媒体库列表（`name`、`type: movies | tvshows`、`paths: ["/alias-movies"]`、`scan_interval`）。
+  - `libraries`: 媒体库列表（`name`、`type: movies | tvshows`、`paths: ["/alias-movies"]`、`scan_concurrency: 2`）；**仅支持手动触发扫库，不设后台定时扫库**，单次扫库通过全局互斥锁防重入，并严格限制探测/刮削并发度与每挂载 QPS。
 - 轻量运维 API（`/api/finlist/*`，需管理员 Token）：
-  - `POST /api/finlist/scan`（手动触发指定或全库扫描）、`GET /api/finlist/scan/status`、`GET /api/finlist/health`。
+  - `POST /api/finlist/scan`（手动触发指定或全库增量扫描，受全局单任务锁 + 并发上限约束）、`GET /api/finlist/scan/status`、`GET /api/finlist/health`。
 - 诊断日志（`log_http_compat: true`）：记录客户端标识、所有 4xx/5xx/404 请求与脱敏参数，专用于 Findroid 联调排错。
 
 ---
@@ -236,4 +236,4 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Phase 1：MVP 闭环（Findroid 可播）** | 项目脚手架 + SQLite + `config.yaml` + `onedrive`/`gdrive`/`alias`/`local` 驱动 + `finlist auth` CLI + 嵌入 `mediastub/core` 探测 + NFO 优先 & TMDB 刮削 + Jellyfin 10.11 核心 API + CI 自动编译部署 | **Android Findroid** 成功登录 NixOS 域名、浏览真实 OneDrive/GDrive 电影与剧集海报墙、302/代理直放 `mp4/mkv/webm`、正常拖拽与续播进度同步。 |
 | **Phase 2：Web 端与体验闭环** | `/socket` WebSocket 实时推送、图片缩放/WebP 缓存、`DisplayPreferences`、改造版 `jellyfin-vue`（裁剪 + 去 `crossorigin` + 明确不可播报错 + 字幕渲染）并由 `finlist` 同端口托管 | **Chrome / Edge** 访问域名完成登录、浏览、Direct Play 播放（含 OneDrive 302 与 GDrive 代理）、外挂字幕切换、收藏/已看实时同步。 |
-| **Phase 3：稳定性与进阶完善** | 定时增量扫库、手动识别/重刮削 API（Identify）、多版本电影合并、Findroid 离线下载、MKV `Chapters` 探测扩展、纯声明式 NixOS `module.nix` 收口 | 长期稳定运行、低内存（目标常驻 < 80 MiB）、全链路零人工干预。 |
+| **Phase 3：稳定性与进阶完善** | 手动限并发增量扫库优化、手动识别/重刮削 API（Identify）、多版本电影合并、Findroid 离线下载、MKV `Chapters` 探测扩展、纯声明式 NixOS `module.nix` 收口 | 长期稳定运行、低内存（目标常驻 < 80 MiB）、扫库严格可控不触发网盘风控。 |
