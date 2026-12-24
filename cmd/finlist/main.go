@@ -82,11 +82,13 @@ func (d *dbTokenStore) SaveOAuthToken(ctx context.Context, mountName, seedHash, 
 	})
 }
 
-// scanControllerAdapter adapts *scanner.Scanner to jellyfin.ScanController and
+// scanControllerAdapter adapts *scanner.Scanner to jellyfin.ExtendedScanController and
 // translates scanner.ErrScanInProgress into jellyfin.ErrScanAlreadyRunning.
 type scanControllerAdapter struct {
 	sc *scanner.Scanner
 }
+
+var _ jellyfin.ExtendedScanController = (*scanControllerAdapter)(nil)
 
 func (a *scanControllerAdapter) ScanAll(ctx context.Context) error {
 	if err := a.sc.ScanAll(ctx); err != nil {
@@ -106,6 +108,30 @@ func (a *scanControllerAdapter) ScanLibrary(ctx context.Context, libraryID strin
 		return err
 	}
 	return nil
+}
+
+func (a *scanControllerAdapter) ScanPath(ctx context.Context, libraryID, subpath string) error {
+	if err := a.sc.ScanPath(ctx, libraryID, subpath); err != nil {
+		if errors.Is(err, scanner.ErrScanInProgress) {
+			return jellyfin.ErrScanAlreadyRunning
+		}
+		return err
+	}
+	return nil
+}
+
+func (a *scanControllerAdapter) ReprobeItem(ctx context.Context, itemID string) error {
+	if err := a.sc.ReprobeItem(ctx, itemID); err != nil {
+		if errors.Is(err, scanner.ErrScanInProgress) {
+			return jellyfin.ErrScanAlreadyRunning
+		}
+		return err
+	}
+	return nil
+}
+
+func (a *scanControllerAdapter) Cancel() bool {
+	return a.sc.Cancel()
 }
 
 func (a *scanControllerAdapter) Status() any {
@@ -235,6 +261,9 @@ func buildAppWithVFSOptions(ctx context.Context, cfg *config.Config, logger *slo
 	sc.SetOnLibraryChanged(func(changedIDs []string) {
 		srv.NotifyLibraryChanged(nil, changedIDs, nil)
 	})
+	sc.SetOnProgress(func(status scanner.ScanStatus) {
+		srv.NotifyScanProgress(status)
+	})
 
 	return &finlistApp{
 		cfg:     cfg,
@@ -276,15 +305,13 @@ func ensureAdminUser(ctx context.Context, store *db.Store, authCfg config.AuthCo
 }
 
 func syncConfiguredLibraries(ctx context.Context, store *db.Store, libs []config.LibraryConfig) error {
-	if len(libs) == 0 {
-		return nil
-	}
 	dbLibs := make([]db.Library, 0, len(libs))
 	for _, lc := range libs {
 		dbLibs = append(dbLibs, db.Library{
-			Name:           lc.Name,
-			CollectionType: lc.Type,
-			VFSPaths:       lc.Paths,
+			Name:            lc.Name,
+			CollectionType:  lc.Type,
+			VFSPaths:        lc.Paths,
+			ScanConcurrency: lc.ScanConcurrency,
 		})
 	}
 	if _, err := store.SyncLibraries(ctx, dbLibs); err != nil {

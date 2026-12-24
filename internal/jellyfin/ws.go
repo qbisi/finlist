@@ -201,6 +201,36 @@ func (h *WSHub) BroadcastLibraryChanged(added, updated, removed []string) {
 	}
 }
 
+// BroadcastScanProgress pushes a FinlistScanProgress message to all connected clients.
+func (h *WSHub) BroadcastScanProgress(status any) {
+	payload, err := json.Marshal(wsEnvelope{
+		MessageType: "FinlistScanProgress",
+		MessageId:   db.NewID(),
+		Data:        status,
+	})
+	if err != nil {
+		return
+	}
+
+	h.mu.RLock()
+	targets := make([]*wsClient, 0, len(h.clients))
+	for c := range h.clients {
+		targets = append(targets, c)
+	}
+	h.mu.RUnlock()
+
+	for _, c := range targets {
+		c.enqueue(payload)
+	}
+}
+
+// NotifyScanProgress broadcasts a FinlistScanProgress WebSocket event to connected clients.
+func (s *Server) NotifyScanProgress(status any) {
+	if s != nil && s.hub != nil {
+		s.hub.BroadcastScanProgress(status)
+	}
+}
+
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	sess, user, info, err := s.authenticateRequest(r)
 	if err != nil {

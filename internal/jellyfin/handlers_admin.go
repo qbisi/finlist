@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,6 +21,7 @@ var ErrScanAlreadyRunning = errors.New("scan already running")
 type triggerScanRequest struct {
 	LibraryID string `json:"library_id"`
 	LibIDAlt  string `json:"libraryId"`
+	Path      string `json:"path"`
 }
 
 type updateMountTokenRequest struct {
@@ -46,13 +48,13 @@ func isScanRunningErr(err error) bool {
 
 func (s *Server) handleAdminScan(w http.ResponseWriter, r *http.Request) {
 	if s.scanner == nil {
-		writeError(w, http.StatusServiceUnavailable, "Scanner unavailable")
+		writePanelError(w, http.StatusServiceUnavailable, "Scanner unavailable")
 		return
 	}
 
 	var req triggerScanRequest
 	if err := decodeOptionalJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "Invalid scan request payload")
+		writePanelError(w, http.StatusBadRequest, "Invalid scan request payload")
 		return
 	}
 	libraryID := db.NormalizeID(queryParam(r, "libraryId"))
@@ -66,6 +68,32 @@ func (s *Server) handleAdminScan(w http.ResponseWriter, r *http.Request) {
 		libraryID = db.NormalizeID(req.LibIDAlt)
 	}
 
+	scanPath := strings.TrimSpace(req.Path)
+	if scanPath == "" {
+		scanPath = strings.TrimSpace(queryParam(r, "path"))
+	}
+	var extScanner ExtendedScanController
+	if scanPath != "" {
+		scanPath = vfs.CleanPath(scanPath)
+		ext, ok := s.scanner.(ExtendedScanController)
+		if !ok {
+			writePanelError(w, http.StatusNotImplemented, "Targeted subpath scanning is unavailable")
+			return
+		}
+		extScanner = ext
+
+		resolvedLibID, err := s.resolveLibraryForSubpath(r.Context(), libraryID, scanPath)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writePanelError(w, http.StatusNotFound, "Library not found")
+				return
+			}
+			writePanelError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		libraryID = resolvedLibID
+	}
+
 	asyncMode := true
 	if syncFlag, ok := queryBool(r, "sync"); ok && syncFlag {
 		asyncMode = false
@@ -74,8 +102,19 @@ func (s *Server) handleAdminScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.scanRunning.CompareAndSwap(false, true) {
-		writeError(w, http.StatusConflict, "A library scan is already in progress")
+		writePanelError(w, http.StatusConflict, "A library scan is already in progress")
 		return
+	}
+
+	runScan := func(ctx context.Context) error {
+		switch {
+		case scanPath != "":
+			return extScanner.ScanPath(ctx, libraryID, scanPath)
+		case libraryID != "":
+			return s.scanner.ScanLibrary(ctx, libraryID)
+		default:
+			return s.scanner.ScanAll(ctx)
+		}
 	}
 
 	if asyncMode {
@@ -91,39 +130,35 @@ func (s *Server) handleAdminScan(w http.ResponseWriter, r *http.Request) {
 			}
 			defer release()
 
-			var err error
-			if libraryID != "" {
-				err = s.scanner.ScanLibrary(s.bgCtx, libraryID)
-			} else {
-				err = s.scanner.ScanAll(s.bgCtx)
-			}
+			err := runScan(s.bgCtx)
 			release()
 			if err != nil {
-				s.logger.Warn("async manual scan failed", "library_id", libraryID, "error", err)
+				if !errors.Is(err, context.Canceled) {
+					s.logger.Warn("async manual scan failed", "library_id", libraryID, "path", scanPath, "error", err)
+				}
 				return
 			}
 			s.NotifyLibraryChanged(nil, nil, nil)
 		}()
-		writeJSON(w, http.StatusAccepted, map[string]any{
+		resp := map[string]any{
 			"status":     "started",
 			"library_id": libraryID,
-		})
+		}
+		if scanPath != "" {
+			resp["path"] = scanPath
+		}
+		writeJSON(w, http.StatusAccepted, resp)
 		return
 	}
 
 	defer s.scanRunning.Store(false)
-	var err error
-	if libraryID != "" {
-		err = s.scanner.ScanLibrary(r.Context(), libraryID)
-	} else {
-		err = s.scanner.ScanAll(r.Context())
-	}
+	err := runScan(r.Context())
 	if err != nil {
 		if isScanRunningErr(err) {
-			writeError(w, http.StatusConflict, "A library scan is already in progress")
+			writePanelError(w, http.StatusConflict, "A library scan is already in progress")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writePanelError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -206,27 +241,31 @@ func (s *Server) handleAdminListMounts(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminUpdateMountToken(w http.ResponseWriter, r *http.Request) {
 	if s.vfs == nil {
-		writeError(w, http.StatusServiceUnavailable, "VFS unavailable")
+		writePanelError(w, http.StatusServiceUnavailable, "VFS unavailable")
 		return
 	}
 
 	name := strings.TrimSpace(r.PathValue("name"))
 	if name == "" {
-		writeError(w, http.StatusBadRequest, "Mount name is required")
+		writePanelError(w, http.StatusBadRequest, "Mount name is required")
 		return
 	}
 
 	var req updateMountTokenRequest
 	if err := decodeOptionalJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "Invalid mount token request payload")
+		writePanelError(w, http.StatusBadRequest, "Invalid mount token request payload")
 		return
 	}
 
-	code := strings.TrimSpace(req.Code)
+	code, parsedRedirectURI := extractOAuthCodeInput(strings.TrimSpace(req.Code))
+	redirectURI := strings.TrimSpace(req.RedirectURI)
+	if redirectURI == "" && parsedRedirectURI != "" {
+		redirectURI = parsedRedirectURI
+	}
 	refreshToken := strings.TrimSpace(req.RefreshToken)
 	accessToken := strings.TrimSpace(req.AccessToken)
 	if code == "" && refreshToken == "" && accessToken == "" {
-		writeError(w, http.StatusBadRequest, "Either Code, RefreshToken, or AccessToken is required")
+		writePanelError(w, http.StatusBadRequest, "Either Code, RefreshToken, or AccessToken is required")
 		return
 	}
 
@@ -235,7 +274,7 @@ func (s *Server) handleAdminUpdateMountToken(w http.ResponseWriter, r *http.Requ
 			r.Context(),
 			name,
 			code,
-			strings.TrimSpace(req.RedirectURI),
+			redirectURI,
 			strings.TrimSpace(req.CodeVerifier),
 		); err != nil {
 			writeMountTokenError(w, err, true)
@@ -280,14 +319,42 @@ func (s *Server) handleAdminUpdateMountToken(w http.ResponseWriter, r *http.Requ
 func writeMountTokenError(w http.ResponseWriter, err error, isCodeExchange bool) {
 	switch {
 	case errors.Is(err, vfs.ErrNoMount):
-		writeError(w, http.StatusNotFound, err.Error())
+		writePanelError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, vfs.ErrOAuthUnsupported), errors.Is(err, vfs.ErrInvalidOAuthInput):
-		writeError(w, http.StatusBadRequest, err.Error())
+		writePanelError(w, http.StatusBadRequest, err.Error())
 	case isCodeExchange:
-		writeError(w, http.StatusBadGateway, err.Error())
+		writePanelError(w, http.StatusBadGateway, err.Error())
 	default:
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writePanelError(w, http.StatusInternalServerError, err.Error())
 	}
+}
+
+// extractOAuthCodeInput accepts either a raw OAuth authorization code or a pasted
+// callback URL (e.g. "http://127.0.0.1:53682/callback?code=...&state=...") and
+// returns the extracted code along with an optional base redirect_uri.
+func extractOAuthCodeInput(raw string) (code string, redirectURI string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		if u, err := url.Parse(raw); err == nil {
+			if c := strings.TrimSpace(u.Query().Get("code")); c != "" {
+				u.RawQuery = ""
+				u.Fragment = ""
+				return c, u.String()
+			}
+		}
+	}
+	if strings.Contains(raw, "code=") && !strings.Contains(raw, "://") {
+		qStr := strings.TrimPrefix(raw, "?")
+		if vals, err := url.ParseQuery(qStr); err == nil {
+			if c := strings.TrimSpace(vals.Get("code")); c != "" {
+				return c, ""
+			}
+		}
+	}
+	return raw, ""
 }
 
 // serveSPA serves static frontend assets from cfg.Server.WebDir with index.html fallback.

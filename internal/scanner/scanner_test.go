@@ -1010,3 +1010,767 @@ func TestScannerFlatMovieSidecarPrimaryAndArtBackdrop(t *testing.T) {
 		t.Fatalf("expected Beta Backdrop/0 from -fanart.jpg over -art.jpg, got %+v err=%v", betaBackdrop, err)
 	}
 }
+
+func TestScannerPanelLibraryAndSQLiteConcurrency(t *testing.T) {
+	requireFFmpegAndFFprobe(t)
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	configRoot := filepath.Join(tmpDir, "config_movies")
+	generateTestVideo(t, filepath.Join(configRoot, "Config Film (2023).mp4"))
+
+	// Prepare an HTTP Range mock driver to verify SQLite lib.ScanConcurrency == 1
+	// on a panel-created library with empty cfg.Libraries.
+	sampleMP4 := filepath.Join(tmpDir, "sample.mp4")
+	generateTestVideo(t, sampleMP4)
+	mp4Bytes, err := os.ReadFile(sampleMP4)
+	if err != nil {
+		t.Fatalf("read sample.mp4: %v", err)
+	}
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "video.mp4", time.Unix(1700000000, 0), bytes.NewReader(mp4Bytes))
+	}))
+	defer httpSrv.Close()
+
+	panelFiles := make([]vfs.Obj, 0, 4)
+	for i := 1; i <= 4; i++ {
+		name := fmt.Sprintf("Panel Movie %d (2024).mp4", i)
+		panelFiles = append(panelFiles, vfs.Obj{
+			ID:      fmt.Sprintf("p-%d", i),
+			Name:    name,
+			Path:    "/" + name,
+			Size:    int64(len(mp4Bytes)),
+			ModTime: time.Unix(1700000000, 0).UTC(),
+			ETag:    fmt.Sprintf("petag-%d", i),
+		})
+	}
+	drv := &httpRangeMockDriver{
+		files:     panelFiles,
+		baseURL:   httpSrv.URL,
+		linkDelay: 30 * time.Millisecond,
+	}
+
+	vfsMgr := vfs.NewEmpty()
+	localDrv, err := vfs.NewLocalDriver(config.MountConfig{Name: "cfg", MountPath: "/cfg", Type: "local", RootDir: configRoot})
+	if err != nil {
+		t.Fatalf("NewLocalDriver: %v", err)
+	}
+	if err := vfsMgr.Mount(config.MountConfig{Name: "cfg", MountPath: "/cfg", Type: "local", RootDir: configRoot}, localDrv); err != nil {
+		t.Fatalf("Mount local: %v", err)
+	}
+	if err := vfsMgr.Mount(config.MountConfig{Name: "panel", MountPath: "/panel", Type: "mock"}, drv); err != nil {
+		t.Fatalf("Mount panel: %v", err)
+	}
+
+	store, err := db.Open(filepath.Join(tmpDir, "finlist.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Seed one config library and one panel library (with ScanConcurrency: 1).
+	cfgLibs, err := store.SyncLibraries(ctx, []db.Library{
+		{Name: "Config Movies", CollectionType: "movies", VFSPaths: []string{"/cfg"}, ScanConcurrency: 2},
+	})
+	if err != nil {
+		t.Fatalf("SyncLibraries: %v", err)
+	}
+	panelLib, err := store.CreateLibrary(ctx, db.Library{
+		Name:            "Panel Movies",
+		CollectionType:  "movies",
+		VFSPaths:        []string{"/panel"},
+		ScanConcurrency: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+
+	// Pass empty cfg.Libraries so Scanner MUST rely on SQLite libraries + lib.ScanConcurrency.
+	sc := New(&config.Config{Server: config.ServerConfig{FFprobePath: "ffprobe"}}, store, vfsMgr, nil, nil, discardLogger())
+	if err := sc.ScanAll(ctx); err != nil {
+		t.Fatalf("ScanAll: %v", err)
+	}
+
+	st := sc.Status()
+	if st.ScannedFiles != 5 || st.Added != 5 || len(st.Errors) != 0 {
+		t.Fatalf("expected 5 added across config+panel libraries, got %+v", st)
+	}
+	if maxInFlight := drv.maxInFlight.Load(); maxInFlight != 1 {
+		t.Fatalf("expected panel library ScanConcurrency=1 enforced, got maxInFlight=%d", maxInFlight)
+	}
+
+	cfgItems, _, err := store.QueryItems(ctx, db.ItemFilter{LibraryID: cfgLibs[0].ID, IncludeTypes: []string{"Movie"}})
+	if err != nil || len(cfgItems) != 1 {
+		t.Fatalf("expected 1 config movie, got len=%d err=%v", len(cfgItems), err)
+	}
+	if cfgItems[0].MetadataSource != "filename" {
+		t.Fatalf("expected MetadataSource=filename for fresh NFO-less item, got %q", cfgItems[0].MetadataSource)
+	}
+
+	panelItems, _, err := store.QueryItems(ctx, db.ItemFilter{LibraryID: panelLib.ID, IncludeTypes: []string{"Movie"}})
+	if err != nil || len(panelItems) != 4 {
+		t.Fatalf("expected 4 panel movies, got len=%d err=%v", len(panelItems), err)
+	}
+
+	// ScanLibrary directly on the panel-created library must also work cleanly.
+	if err := sc.ScanLibrary(ctx, panelLib.ID); err != nil {
+		t.Fatalf("ScanLibrary(panelLib): %v", err)
+	}
+	if st2 := sc.Status(); st2.Skipped != 4 || st2.Added != 0 || st2.Updated != 0 {
+		t.Fatalf("expected 4 skipped on panel library rescan, got %+v", st2)
+	}
+}
+
+func TestScannerScanPathTargetedAndValidation(t *testing.T) {
+	requireFFmpegAndFFprobe(t)
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	moviesRoot := filepath.Join(tmpDir, "movies")
+
+	alphaPath := filepath.Join(moviesRoot, "DirA", "Alpha (2024).mp4")
+	generateTestVideo(t, alphaPath)
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{FFprobePath: "ffprobe"},
+		Mounts: []config.MountConfig{
+			{Name: "movies", MountPath: "/movies", Type: "local", RootDir: moviesRoot},
+		},
+	}
+
+	store, err := db.Open(filepath.Join(tmpDir, "finlist.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	lib, err := store.CreateLibrary(ctx, db.Library{
+		Name:            "Movies",
+		CollectionType:  "movies",
+		VFSPaths:        []string{"/movies"},
+		ScanConcurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+
+	vfsMgr, err := vfs.New(cfg.Mounts, nil)
+	if err != nil {
+		t.Fatalf("vfs.New: %v", err)
+	}
+	sc := New(cfg, store, vfsMgr, nil, nil, discardLogger())
+
+	// Initial full scan indexes Alpha.
+	if err := sc.ScanAll(ctx); err != nil {
+		t.Fatalf("initial ScanAll: %v", err)
+	}
+
+	// Remove Alpha from disk AND add DirB/Beta (with NFO + SRT) and DirC/Gamma + DirC/Delta.
+	// ScanPath on /movies/DirB MUST index Beta and MUST NOT delete Alpha (outside subpath)!
+	if err := os.Remove(alphaPath); err != nil {
+		t.Fatalf("remove alpha: %v", err)
+	}
+	betaDir := filepath.Join(moviesRoot, "DirB")
+	generateTestVideo(t, filepath.Join(betaDir, "Beta (2024).mp4"))
+	writeTestFile(t, filepath.Join(betaDir, "movie.nfo"), []byte(`<movie><title>Beta From NFO</title><year>2024</year></movie>`))
+	writeTestFile(t, filepath.Join(betaDir, "Beta (2024).en.srt"), []byte("1\n00:00:00,000 --> 00:00:01,000\nHi\n"))
+
+	dirC := filepath.Join(moviesRoot, "DirC")
+	generateTestVideo(t, filepath.Join(dirC, "Gamma (2024).mp4"))
+	writeTestFile(t, filepath.Join(dirC, "Gamma (2024).nfo"), []byte(`<movie><title>Gamma Single File</title><year>2024</year></movie>`))
+	generateTestVideo(t, filepath.Join(dirC, "Delta (2024).mp4"))
+
+	// Validate path boundary rejection.
+	for _, badPath := range []string{"", "/other/dir", "/movies2/DirB", "/"} {
+		if err := sc.ScanPath(ctx, lib.ID, badPath); err == nil {
+			t.Fatalf("expected ScanPath(%q) to fail validation, got nil", badPath)
+		}
+	}
+
+	// Targeted directory scan on /movies/DirB.
+	if err := sc.ScanPath(ctx, lib.ID, "/movies/DirB"); err != nil {
+		t.Fatalf("ScanPath(/movies/DirB): %v", err)
+	}
+	stB := sc.Status()
+	if stB.ScannedFiles != 1 || stB.Added != 1 || stB.Deleted != 0 || len(stB.Errors) != 0 {
+		t.Fatalf("unexpected ScanPath DirB status: %+v", stB)
+	}
+
+	items, _, err := store.QueryItems(ctx, db.ItemFilter{LibraryID: lib.ID, IncludeTypes: []string{"Movie"}, SortBy: "SortName"})
+	if err != nil || len(items) != 2 {
+		t.Fatalf("expected Alpha preserved + Beta added (2 movies), got len=%d err=%v", len(items), err)
+	}
+	if items[0].Name != "Alpha" || items[1].Name != "Beta From NFO" {
+		t.Fatalf("unexpected movie names after DirB ScanPath: [%q, %q]", items[0].Name, items[1].Name)
+	}
+	if items[1].MetadataSource != "nfo" {
+		t.Fatalf("expected Beta MetadataSource=nfo, got %q", items[1].MetadataSource)
+	}
+	betaSubs, err := store.ListSubtitles(ctx, items[1].ID)
+	if err != nil || len(betaSubs) != 1 {
+		t.Fatalf("expected 1 subtitle for Beta, got %+v err=%v", betaSubs, err)
+	}
+
+	// Targeted single-file scan on /movies/DirC/Gamma (2024).mp4 MUST index ONLY Gamma (not Delta),
+	// while still matching Gamma's sidecar NFO!
+	if err := sc.ScanPath(ctx, lib.ID, "/movies/DirC/Gamma (2024).mp4"); err != nil {
+		t.Fatalf("ScanPath(single file): %v", err)
+	}
+	stG := sc.Status()
+	if stG.ScannedFiles != 1 || stG.Added != 1 || stG.Deleted != 0 {
+		t.Fatalf("unexpected single-file ScanPath status: %+v", stG)
+	}
+	items2, _, err := store.QueryItems(ctx, db.ItemFilter{LibraryID: lib.ID, IncludeTypes: []string{"Movie"}, SortBy: "SortName"})
+	if err != nil || len(items2) != 3 {
+		t.Fatalf("expected 3 movies (Alpha, Beta, Gamma — NOT Delta), got len=%d err=%v", len(items2), err)
+	}
+	if items2[2].Name != "Gamma Single File" {
+		t.Fatalf("expected Gamma sidecar NFO title, got %q", items2[2].Name)
+	}
+}
+
+func TestScannerCancelAndProgressCallbacks(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	lib, err := store.CreateLibrary(ctx, db.Library{
+		Name:            "Slow Movies",
+		CollectionType:  "movies",
+		VFSPaths:        []string{"/slow"},
+		ScanConcurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+
+	drv := &blockingDriver{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-drv.release:
+		default:
+			close(drv.release)
+		}
+	})
+
+	vfsMgr := vfs.NewEmpty()
+	if err := vfsMgr.Mount(config.MountConfig{Name: "slow", MountPath: "/slow", Type: "mock"}, drv); err != nil {
+		t.Fatalf("vfs.Mount: %v", err)
+	}
+
+	sc := New(&config.Config{}, store, vfsMgr, nil, nil, discardLogger())
+
+	// Cancel returns false when idle.
+	if sc.Cancel() {
+		t.Fatal("expected Cancel()=false when idle")
+	}
+
+	var progMu sync.Mutex
+	var progressEvents []ScanStatus
+	sc.SetOnProgress(func(st ScanStatus) {
+		progMu.Lock()
+		progressEvents = append(progressEvents, st)
+		progMu.Unlock()
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sc.ScanAll(ctx)
+	}()
+
+	select {
+	case <-drv.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scan to start")
+	}
+
+	// ScanPath must also respect the global single-run mutex.
+	if err := sc.ScanPath(ctx, lib.ID, "/slow"); !errors.Is(err, ErrScanInProgress) {
+		t.Fatalf("expected ErrScanInProgress from concurrent ScanPath, got %v", err)
+	}
+
+	// Verify ScanStatus includes CurrentPath JSON field while active.
+	activeSt := sc.Status()
+	if !activeSt.Running || activeSt.CurrentLibrary != "Slow Movies" || activeSt.CurrentPath != "/slow" {
+		t.Fatalf("expected Running=true, CurrentLibrary=Slow Movies, CurrentPath=/slow, got %+v", activeSt)
+	}
+	rawJSON, err := json.Marshal(activeSt)
+	if err != nil || !strings.Contains(string(rawJSON), `"current_path":"/slow"`) {
+		t.Fatalf("expected current_path in JSON, got %s err=%v", string(rawJSON), err)
+	}
+
+	// Cancel active scan cleanly.
+	if !sc.Cancel() {
+		t.Fatal("expected Cancel()=true while scan is running")
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled after Cancel(), got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled scan to exit")
+	}
+
+	finalSt := sc.Status()
+	if finalSt.Running || finalSt.CurrentLibrary != "" || finalSt.CurrentPath != "" || finalSt.FinishedAt.IsZero() {
+		t.Fatalf("expected clean idle status after Cancel(), got %+v", finalSt)
+	}
+	if sc.Cancel() {
+		t.Fatal("expected Cancel()=false after scan finished")
+	}
+
+	progMu.Lock()
+	defer progMu.Unlock()
+	if len(progressEvents) < 2 {
+		t.Fatalf("expected at least start + finish progress events, got %d", len(progressEvents))
+	}
+	if !progressEvents[0].Running {
+		t.Fatalf("expected first progress event Running=true, got %+v", progressEvents[0])
+	}
+	last := progressEvents[len(progressEvents)-1]
+	if last.Running {
+		t.Fatalf("expected final progress event Running=false, got %+v", last)
+	}
+}
+
+func TestScannerIgnoredPathsFilesAndDirs(t *testing.T) {
+	requireFFmpegAndFFprobe(t)
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	moviesRoot := filepath.Join(tmpDir, "movies")
+
+	generateTestVideo(t, filepath.Join(moviesRoot, "Good (2024)", "Good (2024).mp4"))
+	generateTestVideo(t, filepath.Join(moviesRoot, "IgnoredDir", "Hidden (2024).mp4"))
+	generateTestVideo(t, filepath.Join(moviesRoot, "IgnoredFile (2024).mp4"))
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{FFprobePath: "ffprobe"},
+		Mounts: []config.MountConfig{
+			{Name: "movies", MountPath: "/movies", Type: "local", RootDir: moviesRoot},
+		},
+	}
+
+	store, err := db.Open(filepath.Join(tmpDir, "finlist.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	lib, err := store.CreateLibrary(ctx, db.Library{
+		Name:            "Movies",
+		CollectionType:  "movies",
+		VFSPaths:        []string{"/movies"},
+		ScanConcurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+
+	// Ignore one directory and one file; also seed a stale scan_error on the ignored file.
+	if err := store.UpsertIgnoredPath(ctx, db.IgnoredPath{
+		VFSPath:   "/movies/IgnoredDir",
+		LibraryID: lib.ID,
+		Reason:    "extras",
+	}); err != nil {
+		t.Fatalf("UpsertIgnoredPath dir: %v", err)
+	}
+	if err := store.UpsertIgnoredPath(ctx, db.IgnoredPath{
+		VFSPath:   "/movies/IgnoredFile (2024).mp4",
+		LibraryID: lib.ID,
+		Reason:    "corrupt",
+	}); err != nil {
+		t.Fatalf("UpsertIgnoredPath file: %v", err)
+	}
+	if err := store.UpsertScanError(ctx, db.ScanError{
+		VFSPath:   "/movies/IgnoredFile (2024).mp4",
+		LibraryID: lib.ID,
+		Stage:     "probe",
+		Message:   "old failure",
+	}); err != nil {
+		t.Fatalf("UpsertScanError: %v", err)
+	}
+
+	vfsMgr, err := vfs.New(cfg.Mounts, nil)
+	if err != nil {
+		t.Fatalf("vfs.New: %v", err)
+	}
+	sc := New(cfg, store, vfsMgr, nil, nil, discardLogger())
+
+	if err := sc.ScanAll(ctx); err != nil {
+		t.Fatalf("ScanAll with ignored paths: %v", err)
+	}
+	st := sc.Status()
+	if st.Added != 1 || st.Skipped < 2 || len(st.Errors) != 0 {
+		t.Fatalf("expected Added=1 and Skipped>=2 (dir+file), got %+v", st)
+	}
+	if probes := sc.probeCount.Load(); probes != 1 {
+		t.Fatalf("expected only 1 probe (ignored dir & file skipped without probing), got %d", probes)
+	}
+
+	items, _, err := store.QueryItems(ctx, db.ItemFilter{LibraryID: lib.ID, IncludeTypes: []string{"Movie"}})
+	if err != nil || len(items) != 1 || items[0].Name != "Good" {
+		t.Fatalf("expected only Good indexed, got %+v err=%v", items, err)
+	}
+
+	// Stale scan_error on ignored file must have been cleared.
+	scanErrs, err := store.ListScanErrors(ctx, lib.ID)
+	if err != nil || len(scanErrs) != 0 {
+		t.Fatalf("expected ignored file scan error cleared, got %+v err=%v", scanErrs, err)
+	}
+
+	// Un-ignore IgnoredFile -> next scan indexes it!
+	if err := store.DeleteIgnoredPath(ctx, "/movies/IgnoredFile (2024).mp4"); err != nil {
+		t.Fatalf("DeleteIgnoredPath: %v", err)
+	}
+	if err := sc.ScanAll(ctx); err != nil {
+		t.Fatalf("ScanAll after un-ignoring file: %v", err)
+	}
+	items2, _, err := store.QueryItems(ctx, db.ItemFilter{LibraryID: lib.ID, IncludeTypes: []string{"Movie"}})
+	if err != nil || len(items2) != 2 {
+		t.Fatalf("expected 2 movies after un-ignoring file, got len=%d err=%v", len(items2), err)
+	}
+}
+
+func TestScannerScanErrorsRecordAndClearOnRetry(t *testing.T) {
+	requireFFmpegAndFFprobe(t)
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	moviesRoot := filepath.Join(tmpDir, "movies")
+
+	generateTestVideo(t, filepath.Join(moviesRoot, "Healthy (2024).mp4"))
+	brokenDiskPath := filepath.Join(moviesRoot, "Broken (2024).mp4")
+	writeTestFile(t, brokenDiskPath, []byte("not-a-valid-mp4-container-bytes"))
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{FFprobePath: "ffprobe"},
+		Mounts: []config.MountConfig{
+			{Name: "movies", MountPath: "/movies", Type: "local", RootDir: moviesRoot},
+		},
+	}
+
+	store, err := db.Open(filepath.Join(tmpDir, "finlist.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	lib, err := store.CreateLibrary(ctx, db.Library{
+		Name:            "Movies",
+		CollectionType:  "movies",
+		VFSPaths:        []string{"/movies"},
+		ScanConcurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+
+	vfsMgr, err := vfs.New(cfg.Mounts, nil)
+	if err != nil {
+		t.Fatalf("vfs.New: %v", err)
+	}
+	sc := New(cfg, store, vfsMgr, nil, nil, discardLogger())
+
+	// First scan: Healthy succeeds, Broken fails probe and persists to scan_errors.
+	if err := sc.ScanAll(ctx); err != nil {
+		t.Fatalf("ScanAll: %v", err)
+	}
+	st := sc.Status()
+	if st.Added != 1 || len(st.Errors) != 1 {
+		t.Fatalf("expected Added=1 and 1 error, got %+v", st)
+	}
+
+	scanErrs, err := store.ListScanErrors(ctx, lib.ID)
+	if err != nil || len(scanErrs) != 1 {
+		t.Fatalf("expected 1 persisted scan_error, got %+v err=%v", scanErrs, err)
+	}
+	if scanErrs[0].VFSPath != "/movies/Broken (2024).mp4" || scanErrs[0].LibraryID != lib.ID || scanErrs[0].Stage != "probe" || scanErrs[0].Message == "" || scanErrs[0].LastSeen.IsZero() {
+		t.Fatalf("unexpected scan_error record: %+v", scanErrs[0])
+	}
+
+	// Fix the broken file and retry via targeted single-file ScanPath -> succeeds & clears scan_errors!
+	generateTestVideo(t, brokenDiskPath)
+	if err := sc.ScanPath(ctx, lib.ID, "/movies/Broken (2024).mp4"); err != nil {
+		t.Fatalf("ScanPath retry: %v", err)
+	}
+	stRetry := sc.Status()
+	if stRetry.Added != 1 || len(stRetry.Errors) != 0 {
+		t.Fatalf("expected retry Added=1 with 0 errors, got %+v", stRetry)
+	}
+
+	scanErrsAfter, err := store.ListScanErrors(ctx, lib.ID)
+	if err != nil || len(scanErrsAfter) != 0 {
+		t.Fatalf("expected scan_errors cleared after successful retry, got %+v err=%v", scanErrsAfter, err)
+	}
+}
+
+func TestScannerLockedFieldsLockedImagesAndReprobeItem(t *testing.T) {
+	requireFFmpegAndFFprobe(t)
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	moviesRoot := filepath.Join(tmpDir, "movies")
+	tvRoot := filepath.Join(tmpDir, "tv")
+	cacheDir := filepath.Join(tmpDir, "cache")
+
+	// 1. Setup Movie with NFO, poster, and subtitle.
+	movieDir := filepath.Join(moviesRoot, "Curated (2020)")
+	generateTestVideo(t, filepath.Join(movieDir, "Curated (2020).mp4"))
+	writeTestFile(t, filepath.Join(movieDir, "movie.nfo"), []byte(`<movie>
+  <title>Original NFO Title</title>
+  <originaltitle>Original Title V1</originaltitle>
+  <sorttitle>Original Sort</sorttitle>
+  <plot>Original NFO plot.</plot>
+  <year>2020</year>
+  <premiered>2020-01-01</premiered>
+  <mpaa>PG</mpaa>
+  <rating>7.0</rating>
+  <genre>Drama</genre>
+</movie>`))
+	writeTestFile(t, filepath.Join(movieDir, "poster.jpg"), generateTestJPEG(t, 200, 300, color.RGBA{R: 10, G: 20, B: 30, A: 255}))
+	writeTestFile(t, filepath.Join(movieDir, "Curated (2020).zh.srt"), []byte("1\n00:00:00,000 --> 00:00:01,000\n中文字幕\n"))
+
+	// 2. Setup TV Episode with NFO.
+	epDir := filepath.Join(tvRoot, "LockedShow (2022)", "Season 01")
+	generateTestVideo(t, filepath.Join(epDir, "LockedShow.S01E01.mkv"))
+	writeTestFile(t, filepath.Join(epDir, "LockedShow.S01E01.nfo"), []byte(`<episodedetails>
+  <title>Original Episode Title</title>
+  <plot>Original episode plot.</plot>
+  <season>1</season>
+  <episode>1</episode>
+</episodedetails>`))
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{CacheDir: cacheDir, FFprobePath: "ffprobe"},
+		Mounts: []config.MountConfig{
+			{Name: "movies", MountPath: "/movies", Type: "local", RootDir: moviesRoot},
+			{Name: "tv", MountPath: "/tv", Type: "local", RootDir: tvRoot},
+		},
+	}
+
+	store, err := db.Open(filepath.Join(tmpDir, "finlist.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	movieLib, err := store.CreateLibrary(ctx, db.Library{Name: "Movies", CollectionType: "movies", VFSPaths: []string{"/movies"}, ScanConcurrency: 2})
+	if err != nil {
+		t.Fatalf("CreateLibrary movies: %v", err)
+	}
+	tvLib, err := store.CreateLibrary(ctx, db.Library{Name: "TV", CollectionType: "tvshows", VFSPaths: []string{"/tv"}, ScanConcurrency: 2})
+	if err != nil {
+		t.Fatalf("CreateLibrary tv: %v", err)
+	}
+
+	vfsMgr, err := vfs.New(cfg.Mounts, nil)
+	if err != nil {
+		t.Fatalf("vfs.New: %v", err)
+	}
+	imgCache, err := metadata.NewImageCache(cacheDir, "", nil)
+	if err != nil {
+		t.Fatalf("NewImageCache: %v", err)
+	}
+
+	sc := New(cfg, store, vfsMgr, nil, imgCache, discardLogger())
+	if err := sc.ScanAll(ctx); err != nil {
+		t.Fatalf("initial ScanAll: %v", err)
+	}
+
+	movies, _, err := store.QueryItems(ctx, db.ItemFilter{LibraryID: movieLib.ID, IncludeTypes: []string{"Movie"}})
+	if err != nil || len(movies) != 1 {
+		t.Fatalf("QueryItems movies: len=%d err=%v", len(movies), err)
+	}
+	movie := movies[0]
+	if movie.MetadataSource != "nfo" {
+		t.Fatalf("expected initial MetadataSource=nfo, got %q", movie.MetadataSource)
+	}
+
+	// Manually edit & lock name, overview, year, and genres via UpdateItemMetadata.
+	manualName := "Manual Curated Title"
+	manualOverview := "Handcrafted overview that must never be overwritten."
+	manualYear := 2021
+	manualGenres := []string{"Custom Sci-Fi", "Noir"}
+	if _, err := store.UpdateItemMetadata(ctx, movie.ID, db.ItemMetadataPatch{
+		Name:     &manualName,
+		Overview: &manualOverview,
+		Year:     &manualYear,
+		Genres:   &manualGenres,
+	}); err != nil {
+		t.Fatalf("UpdateItemMetadata movie: %v", err)
+	}
+
+	// Upload & lock a custom Primary image (is_locked=1).
+	customPosterPath := filepath.Join(cacheDir, "images", "custom", movie.ID+"_Primary.jpg")
+	writeTestFile(t, customPosterPath, generateTestJPEG(t, 240, 360, color.RGBA{R: 250, G: 10, B: 10, A: 255}))
+	if err := store.UpsertImageLocked(ctx, db.Image{
+		ItemID:     movie.ID,
+		ImageType:  "Primary",
+		ImageIndex: 0,
+		Tag:        "customlockedtag1",
+		SourceType: "custom",
+		SourceRef:  "custom:primary",
+		LocalPath:  customPosterPath,
+		Width:      240,
+		Height:     360,
+		IsLocked:   true,
+	}, true); err != nil {
+		t.Fatalf("UpsertImageLocked custom Primary: %v", err)
+	}
+
+	// Modify NFO on disk (both locked and unlocked fields), change poster.jpg, add fanart.jpg + .en.srt.
+	writeTestFile(t, filepath.Join(movieDir, "movie.nfo"), []byte(`<movie>
+  <title>NFO V2 Should Not Overwrite Locked Name</title>
+  <originaltitle>Original Title V2</originaltitle>
+  <sorttitle>Sort V2</sorttitle>
+  <plot>NFO V2 plot should not overwrite locked overview.</plot>
+  <year>2025</year>
+  <premiered>2025-05-05</premiered>
+  <mpaa>R</mpaa>
+  <rating>8.8</rating>
+  <genre>Action</genre>
+</movie>`))
+	writeTestFile(t, filepath.Join(movieDir, "poster.jpg"), generateTestJPEG(t, 210, 310, color.RGBA{R: 50, G: 60, B: 70, A: 255}))
+	writeTestFile(t, filepath.Join(movieDir, "fanart.jpg"), generateTestJPEG(t, 320, 180, color.RGBA{R: 90, G: 180, B: 40, A: 255}))
+	writeTestFile(t, filepath.Join(movieDir, "Curated (2020).en.srt"), []byte("1\n00:00:00,000 --> 00:00:01,000\nEnglish Sub\n"))
+
+	// Rescan triggers NFO refresh (since NFO changed) -> locked fields & locked Primary image MUST survive!
+	if err := sc.ScanLibrary(ctx, movieLib.ID); err != nil {
+		t.Fatalf("ScanLibrary after NFO change: %v", err)
+	}
+
+	gotMovie, err := store.GetItem(ctx, movie.ID)
+	if err != nil {
+		t.Fatalf("GetItem movie: %v", err)
+	}
+	if gotMovie.Name != manualName || gotMovie.Overview != manualOverview || gotMovie.Year != manualYear {
+		t.Fatalf("locked movie fields were overwritten on rescan: %+v", gotMovie)
+	}
+	if gotMovie.MetadataSource != "manual" || len(gotMovie.LockedFields) != 4 {
+		t.Fatalf("expected MetadataSource=manual and 4 locked fields preserved, got source=%q locked=%v", gotMovie.MetadataSource, gotMovie.LockedFields)
+	}
+	if gotMovie.OriginalTitle != "Original Title V2" || gotMovie.OfficialRating != "R" || gotMovie.PremiereDate != "2025-05-05" || gotMovie.CommunityRating != 8.8 {
+		t.Fatalf("expected unlocked movie fields refreshed from NFO V2, got %+v", gotMovie)
+	}
+
+	gotGenres, err := store.ListItemGenres(ctx, movie.ID)
+	if err != nil || len(gotGenres) != 2 || gotGenres[0].Name != "Custom Sci-Fi" || gotGenres[1].Name != "Noir" {
+		t.Fatalf("expected locked genres preserved, got %+v err=%v", gotGenres, err)
+	}
+
+	primaryImg, err := store.GetImage(ctx, movie.ID, "Primary", 0)
+	if err != nil || primaryImg.SourceType != "custom" || !primaryImg.IsLocked || primaryImg.Tag != "customlockedtag1" {
+		t.Fatalf("expected locked custom Primary image preserved, got %+v err=%v", primaryImg, err)
+	}
+	backdropImg, err := store.GetImage(ctx, movie.ID, "Backdrop", 0)
+	if err != nil || backdropImg.SourceType != "vfs" || !strings.HasSuffix(backdropImg.SourceRef, "/fanart.jpg") {
+		t.Fatalf("expected unlocked Backdrop synced from fanart.jpg, got %+v err=%v", backdropImg, err)
+	}
+
+	// ReprobeItem: re-runs probe.ProbeMedia unconditionally, syncs sidecars, and respects locks!
+	probesBefore := sc.probeCount.Load()
+	if err := sc.ReprobeItem(ctx, movie.ID); err != nil {
+		t.Fatalf("ReprobeItem movie: %v", err)
+	}
+	if sc.probeCount.Load() != probesBefore+1 {
+		t.Fatalf("expected probeCount to increment by 1 on ReprobeItem, got %d -> %d", probesBefore, sc.probeCount.Load())
+	}
+	afterReprobe, err := store.GetItem(ctx, movie.ID)
+	if err != nil {
+		t.Fatalf("GetItem after ReprobeItem: %v", err)
+	}
+	if afterReprobe.Name != manualName || afterReprobe.Overview != manualOverview || afterReprobe.Year != manualYear || afterReprobe.MetadataSource != "manual" {
+		t.Fatalf("ReprobeItem violated locked fields: %+v", afterReprobe)
+	}
+	subsAfterReprobe, err := store.ListSubtitles(ctx, movie.ID)
+	if err != nil || len(subsAfterReprobe) != 2 {
+		t.Fatalf("expected 2 subtitles after ReprobeItem, got %+v err=%v", subsAfterReprobe, err)
+	}
+	primaryAfterReprobe, err := store.GetImage(ctx, movie.ID, "Primary", 0)
+	if err != nil || primaryAfterReprobe.SourceType != "custom" || !primaryAfterReprobe.IsLocked {
+		t.Fatalf("ReprobeItem overwrote locked Primary image: %+v err=%v", primaryAfterReprobe, err)
+	}
+
+	// Wildcard lock "*": preserves ALL metadata fields even when NFO changes again.
+	wildcard := []string{"*"}
+	if _, err := store.UpdateItemMetadata(ctx, movie.ID, db.ItemMetadataPatch{LockedFields: &wildcard}); err != nil {
+		t.Fatalf("set wildcard lock: %v", err)
+	}
+	writeTestFile(t, filepath.Join(movieDir, "movie.nfo"), []byte(`<movie>
+  <title>NFO V3 Blocked By Wildcard</title>
+  <originaltitle>Original Title V3 Blocked</originaltitle>
+  <mpaa>NC-17</mpaa>
+</movie>`))
+	if err := sc.ReprobeItem(ctx, movie.ID); err != nil {
+		t.Fatalf("ReprobeItem under wildcard lock: %v", err)
+	}
+	afterWildcard, err := store.GetItem(ctx, movie.ID)
+	if err != nil {
+		t.Fatalf("GetItem after wildcard reprobe: %v", err)
+	}
+	if afterWildcard.Name != manualName || afterWildcard.OriginalTitle != "Original Title V2" || afterWildcard.OfficialRating != "R" {
+		t.Fatalf("wildcard lock failed to protect all fields: %+v", afterWildcard)
+	}
+
+	// UnlockAll: ReprobeItem now refreshes from NFO V3 and resets MetadataSource to "nfo".
+	if _, err := store.UpdateItemMetadata(ctx, movie.ID, db.ItemMetadataPatch{UnlockAll: true}); err != nil {
+		t.Fatalf("UnlockAll: %v", err)
+	}
+	if err := sc.ReprobeItem(ctx, movie.ID); err != nil {
+		t.Fatalf("ReprobeItem after UnlockAll: %v", err)
+	}
+	afterUnlock, err := store.GetItem(ctx, movie.ID)
+	if err != nil {
+		t.Fatalf("GetItem after UnlockAll reprobe: %v", err)
+	}
+	if afterUnlock.Name != "NFO V3 Blocked By Wildcard" || afterUnlock.OfficialRating != "NC-17" || afterUnlock.MetadataSource != "nfo" {
+		t.Fatalf("expected unlocked fields refreshed from NFO V3 with source=nfo, got %+v", afterUnlock)
+	}
+
+	// Episode ReprobeItem respecting locked season_number, episode_number, and name.
+	eps, _, err := store.QueryItems(ctx, db.ItemFilter{LibraryID: tvLib.ID, IncludeTypes: []string{"Episode"}})
+	if err != nil || len(eps) != 1 {
+		t.Fatalf("QueryItems episodes: len=%d err=%v", len(eps), err)
+	}
+	ep := eps[0]
+	epLockedName := "Manual Episode Name"
+	epLockedSeason := 2
+	epLockedNum := 9
+	if _, err := store.UpdateItemMetadata(ctx, ep.ID, db.ItemMetadataPatch{
+		Name:          &epLockedName,
+		SeasonNumber:  &epLockedSeason,
+		EpisodeNumber: &epLockedNum,
+	}); err != nil {
+		t.Fatalf("UpdateItemMetadata episode: %v", err)
+	}
+	writeTestFile(t, filepath.Join(epDir, "LockedShow.S01E01.nfo"), []byte(`<episodedetails>
+  <title>NFO Overwrite Attempt</title>
+  <plot>Updated episode plot from NFO.</plot>
+  <season>1</season>
+  <episode>1</episode>
+</episodedetails>`))
+
+	if err := sc.ReprobeItem(ctx, ep.ID); err != nil {
+		t.Fatalf("ReprobeItem episode: %v", err)
+	}
+	gotEp, err := store.GetItem(ctx, ep.ID)
+	if err != nil {
+		t.Fatalf("GetItem episode: %v", err)
+	}
+	if gotEp.Name != epLockedName || gotEp.SeasonNumber != 2 || gotEp.EpisodeNumber != 9 || gotEp.MetadataSource != "manual" {
+		t.Fatalf("locked episode fields were overwritten: %+v", gotEp)
+	}
+	if gotEp.Overview != "Updated episode plot from NFO." {
+		t.Fatalf("expected unlocked episode overview updated, got %q", gotEp.Overview)
+	}
+}

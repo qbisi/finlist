@@ -549,12 +549,12 @@ libraries:
 	}
 	var pbResp struct {
 		MediaSources []struct {
-			Id                  string `json:"Id"`
-			Container           string `json:"Container"`
-			SupportsDirectPlay  bool   `json:"SupportsDirectPlay"`
-			SupportsDirectStream bool  `json:"SupportsDirectStream"`
-			SupportsTranscoding bool   `json:"SupportsTranscoding"`
-			MediaStreams        []struct {
+			Id                   string `json:"Id"`
+			Container            string `json:"Container"`
+			SupportsDirectPlay   bool   `json:"SupportsDirectPlay"`
+			SupportsDirectStream bool   `json:"SupportsDirectStream"`
+			SupportsTranscoding  bool   `json:"SupportsTranscoding"`
+			MediaStreams         []struct {
 				Type           string `json:"Type"`
 				Index          int    `json:"Index"`
 				Codec          string `json:"Codec"`
@@ -1642,5 +1642,180 @@ mounts:
 		if m.Type != "189pc" || !m.Authorized || m.NeedsAuth || (m.CloudType != "personal" && m.CloudType != "family") {
 			t.Fatalf("unexpected 189pc mount status: %+v", m)
 		}
+	}
+}
+
+func TestPanelControlPlaneIntegration(t *testing.T) {
+	requireFFmpeg(t)
+
+	tmpDir := t.TempDir()
+	mediaRoot := filepath.Join(tmpDir, "media")
+	subA := filepath.Join(mediaRoot, "SetA", "Alpha (2023)")
+	subB := filepath.Join(mediaRoot, "SetB", "Beta (2024)")
+	generateTestVideo(t, filepath.Join(subA, "Alpha.2023.mp4"))
+	generateTestVideo(t, filepath.Join(subB, "Beta.2024.mp4"))
+
+	dataDir := filepath.Join(tmpDir, "data")
+	cacheDir := filepath.Join(tmpDir, "cache")
+	cfgYAML := fmt.Sprintf(`
+server:
+  listen: "127.0.0.1:0"
+  server_name: "finlist-panel-e2e"
+  data_dir: %q
+  cache_dir: %q
+  log_level: "warn"
+auth:
+  username: "admin"
+  password: "secret-password"
+mounts:
+  - name: "local-media"
+    mount_path: "/media"
+    type: "local"
+    root_dir: %q
+`, dataDir, cacheDir, mediaRoot)
+
+	cfg, err := config.Parse([]byte(cfgYAML))
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+
+	ctx := context.Background()
+	app, err := buildApp(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildApp: %v", err)
+	}
+	defer func() { _ = app.Close() }()
+
+	ts := httptest.NewServer(app.server)
+	defer ts.Close()
+
+	apiClient, err := newFinlistAPIClient(ts.URL)
+	if err != nil {
+		t.Fatalf("newFinlistAPIClient: %v", err)
+	}
+	adminTok, err := apiClient.authenticate(ctx, "admin", "secret-password")
+	if err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+
+	doReq := func(method, path string, body any) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, rdr)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Emby-Token", adminTok)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp, raw
+	}
+
+	// 1. Create a panel library via POST /api/finlist/libraries.
+	resp, raw := doReq(http.MethodPost, "/api/finlist/libraries", map[string]any{
+		"name":             "Panel Movies",
+		"collection_type":  "movies",
+		"vfs_paths":        []string{"/media"},
+		"scan_concurrency": 2,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create panel library status %d: %s", resp.StatusCode, string(raw))
+	}
+	var lib struct {
+		ID     string `json:"id"`
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(raw, &lib); err != nil {
+		t.Fatalf("decode library: %v", err)
+	}
+	if lib.ID == "" || lib.Source != "panel" {
+		t.Fatalf("unexpected created library: %+v", lib)
+	}
+
+	// 2. Run a targeted synchronous subpath scan for /media/SetA only.
+	resp, raw = doReq(http.MethodPost, "/api/finlist/scan?sync=true", map[string]any{
+		"library_id": lib.ID,
+		"path":       "/media/SetA",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("subpath scan status %d: %s", resp.StatusCode, string(raw))
+	}
+
+	// Verify only Alpha was indexed (Beta under SetB untouched).
+	resp, raw = doReq(http.MethodGet, "/api/finlist/media?libraryId="+lib.ID, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /media status %d: %s", resp.StatusCode, string(raw))
+	}
+	var mediaList struct {
+		Total int `json:"total"`
+		Items []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &mediaList); err != nil {
+		t.Fatalf("decode media list: %v", err)
+	}
+	if mediaList.Total != 1 || len(mediaList.Items) != 1 {
+		t.Fatalf("expected exactly 1 indexed item from SetA, got %+v", mediaList)
+	}
+	itemID := mediaList.Items[0].ID
+
+	// 3. Edit metadata via PATCH /api/finlist/items/{id} and reprobe via POST /api/finlist/items/{id}/reprobe.
+	resp, raw = doReq(http.MethodPatch, "/api/finlist/items/"+itemID, map[string]any{
+		"name": "Locked Alpha Title",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH item status %d: %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doReq(http.MethodPost, "/api/finlist/items/"+itemID+"/reprobe", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST reprobe status %d: %s", resp.StatusCode, string(raw))
+	}
+	var reprobed struct {
+		Item struct {
+			Name         string   `json:"name"`
+			LockedFields []string `json:"locked_fields"`
+		} `json:"item"`
+		MediaFile *struct {
+			Container string `json:"container"`
+		} `json:"media_file"`
+	}
+	if err := json.Unmarshal(raw, &reprobed); err != nil {
+		t.Fatalf("decode reprobed item: %v", err)
+	}
+	if reprobed.Item.Name != "Locked Alpha Title" || reprobed.MediaFile == nil || reprobed.MediaFile.Container != "mp4" {
+		t.Fatalf("unexpected reprobed item: %+v", reprobed)
+	}
+
+	// 4. Restart app (buildApp again against same DB) and verify panel library survives restart.
+	ts.Close()
+	if err := app.Close(); err != nil {
+		t.Fatalf("close app: %v", err)
+	}
+	app2, err := buildApp(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("second buildApp: %v", err)
+	}
+	defer func() { _ = app2.Close() }()
+
+	libsAfter, err := app2.store.ListLibraries(ctx)
+	if err != nil {
+		t.Fatalf("ListLibraries after restart: %v", err)
+	}
+	if len(libsAfter) != 1 || libsAfter[0].ID != lib.ID || libsAfter[0].Source != "panel" {
+		t.Fatalf("panel library did not survive restart: %+v", libsAfter)
 	}
 }

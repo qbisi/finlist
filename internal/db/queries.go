@@ -6,12 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
 
 // ErrNotFound is returned when a requested record does not exist.
 var ErrNotFound = sql.ErrNoRows
+
+// ErrConfigLibraryReadOnly is returned when attempting to modify or delete a
+// read-only library managed by config.yaml (source = 'config').
+var ErrConfigLibraryReadOnly = errors.New("config-managed library is read-only")
 
 // fixedRFC3339UTC formats timestamps in fixed-width UTC RFC3339Nano so SQLite
 // lexicographical ordering matches chronological ordering exactly.
@@ -62,6 +67,74 @@ func placeholders(n int) string {
 		return ""
 	}
 	return strings.Repeat("?,", n-1) + "?"
+}
+
+func clampScanConcurrency(n int) int {
+	if n <= 0 {
+		return 2
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
+func normalizeVFSPath(p string) string {
+	p = strings.TrimSpace(p)
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+		if p == "" {
+			return "/"
+		}
+	}
+	return p
+}
+
+func cleanVFSPaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, raw := range paths {
+		p := normalizeVFSPath(raw)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+// NormalizeLockedFields trims, lowercases, deduplicates, and sorts locked field names.
+func NormalizeLockedFields(fields []string) []string {
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, raw := range fields {
+		f := strings.ToLower(strings.TrimSpace(raw))
+		if f == "" {
+			continue
+		}
+		if _, dup := seen[f]; dup {
+			continue
+		}
+		seen[f] = struct{}{}
+		out = append(out, f)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func formatLockedFields(fields []string) string {
+	return strings.Join(NormalizeLockedFields(fields), ",")
+}
+
+func parseLockedFields(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	return NormalizeLockedFields(strings.Split(raw, ","))
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +312,93 @@ func (s *Store) DeleteSession(ctx context.Context, token string) error {
 	return err
 }
 
+// ListSessions returns all active sessions ordered by most recent activity.
+func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT token, user_id, device_id, device_name, client_name, client_version, last_activity, created_at
+		FROM sessions
+		ORDER BY last_activity DESC, created_at DESC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Session, 0)
+	for rows.Next() {
+		var sess Session
+		var lastAct, createdAt string
+		if err := rows.Scan(
+			&sess.Token, &sess.UserID, &sess.DeviceID, &sess.DeviceName,
+			&sess.ClientName, &sess.ClientVersion, &lastAct, &createdAt,
+		); err != nil {
+			return nil, err
+		}
+		sess.LastActivity = parseTime(lastAct)
+		sess.CreatedAt = parseTime(createdAt)
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// DeleteSessionByPrefix deletes a session only if prefix is at least 8 characters
+// and uniquely matches exactly one session token.
+func (s *Store) DeleteSessionByPrefix(ctx context.Context, prefix string) (bool, error) {
+	prefix = strings.TrimSpace(prefix)
+	if len(prefix) < 8 {
+		return false, errors.New("session token prefix must be at least 8 characters")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin delete session by prefix tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT token FROM sessions WHERE token LIKE ? ESCAPE '\' LIMIT 2`,
+		escapeLike(prefix)+"%",
+	)
+	if err != nil {
+		return false, fmt.Errorf("match session prefix: %w", err)
+	}
+	var matches []string
+	for rows.Next() {
+		var tok string
+		if err := rows.Scan(&tok); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		matches = append(matches, tok)
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+
+	if len(matches) == 0 {
+		return false, nil
+	}
+	if len(matches) > 1 {
+		return false, errors.New("session token prefix is ambiguous")
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE token = ?`, matches[0])
+	if err != nil {
+		return false, fmt.Errorf("delete session by prefix: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 // ---------------------------------------------------------------------------
 // OAuth Token Rotation Store
 // ---------------------------------------------------------------------------
@@ -299,22 +459,23 @@ func (s *Store) SaveOAuthToken(ctx context.Context, tok OAuthToken) error {
 // Libraries
 // ---------------------------------------------------------------------------
 
-// SyncLibraries upserts configured libraries with deterministic IDs derived
-// from library name when ID is empty, preserving existing items and user data
-// for retained libraries while pruning any libraries removed from configuration
-// (cascading cleanly to stale items).
-func (s *Store) SyncLibraries(ctx context.Context, libs []Library) ([]Library, error) {
+// SyncLibraries upserts configured libraries (tagged with source='config') with
+// deterministic IDs derived from library name when ID is empty, preserving
+// existing items and user data for retained libraries while pruning ONLY
+// source='config' libraries removed from configuration. Panel-managed libraries
+// (source='panel') are NEVER deleted or overwritten.
+func (s *Store) SyncLibraries(ctx context.Context, configLibs []Library) ([]Library, error) {
 	type preparedLib struct {
 		lib       Library
 		pathsJSON string
 	}
 
 	now := time.Now().UTC()
-	prepared := make([]preparedLib, 0, len(libs))
-	keepIDs := make([]string, 0, len(libs))
-	seenIDs := make(map[string]struct{}, len(libs))
+	prepared := make([]preparedLib, 0, len(configLibs))
+	keepIDs := make([]string, 0, len(configLibs))
+	seenIDs := make(map[string]struct{}, len(configLibs))
 
-	for _, lib := range libs {
+	for _, lib := range configLibs {
 		lib.Name = strings.TrimSpace(lib.Name)
 		if lib.Name == "" {
 			return nil, errors.New("library name must not be empty")
@@ -324,6 +485,8 @@ func (s *Store) SyncLibraries(ctx context.Context, libs []Library) ([]Library, e
 		} else {
 			lib.ID = NormalizeID(lib.ID)
 		}
+		lib.Source = LibrarySourceConfig
+		lib.ScanConcurrency = clampScanConcurrency(lib.ScanConcurrency)
 		if lib.VFSPaths == nil {
 			lib.VFSPaths = []string{}
 		}
@@ -348,33 +511,51 @@ func (s *Store) SyncLibraries(ctx context.Context, libs []Library) ([]Library, e
 	defer func() { _ = tx.Rollback() }()
 
 	if len(keepIDs) == 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM libraries`); err != nil {
-			return nil, fmt.Errorf("prune removed libraries: %w", err)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM libraries WHERE source = ?`, LibrarySourceConfig); err != nil {
+			return nil, fmt.Errorf("prune removed config libraries: %w", err)
 		}
 	} else {
-		args := make([]any, len(keepIDs))
-		for i, id := range keepIDs {
-			args[i] = id
+		args := make([]any, 0, len(keepIDs)+1)
+		args = append(args, LibrarySourceConfig)
+		for _, id := range keepIDs {
+			args = append(args, id)
 		}
 		if _, err := tx.ExecContext(ctx,
-			fmt.Sprintf(`DELETE FROM libraries WHERE id NOT IN (%s)`, placeholders(len(keepIDs))),
+			fmt.Sprintf(`DELETE FROM libraries WHERE source = ? AND id NOT IN (%s)`, placeholders(len(keepIDs))),
 			args...,
 		); err != nil {
-			return nil, fmt.Errorf("prune removed libraries: %w", err)
+			return nil, fmt.Errorf("prune removed config libraries: %w", err)
 		}
 	}
 
 	out := make([]Library, 0, len(prepared))
 	for _, p := range prepared {
 		lib := p.lib
+
+		// Never overwrite an existing panel-managed library with the same ID or name.
+		var existingSource string
+		err := tx.QueryRowContext(ctx,
+			`SELECT source FROM libraries WHERE id = ? OR name = ? LIMIT 1`,
+			lib.ID, lib.Name,
+		).Scan(&existingSource)
+		if err == nil && existingSource == LibrarySourcePanel {
+			continue
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("check existing library %q: %w", lib.Name, err)
+		}
+
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO libraries(id, name, collection_type, vfs_paths_json, created_at)
-			VALUES(?, ?, ?, ?, ?)
+			INSERT INTO libraries(id, name, collection_type, vfs_paths_json, source, scan_concurrency, created_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				name=excluded.name,
 				collection_type=excluded.collection_type,
-				vfs_paths_json=excluded.vfs_paths_json`,
-			lib.ID, lib.Name, lib.CollectionType, p.pathsJSON, formatTime(lib.CreatedAt),
+				vfs_paths_json=excluded.vfs_paths_json,
+				source=excluded.source,
+				scan_concurrency=excluded.scan_concurrency
+			WHERE libraries.source = 'config'`,
+			lib.ID, lib.Name, lib.CollectionType, p.pathsJSON, LibrarySourceConfig, lib.ScanConcurrency, formatTime(lib.CreatedAt),
 		); err != nil {
 			return nil, fmt.Errorf("upsert library %q: %w", lib.Name, err)
 		}
@@ -393,10 +574,115 @@ func (s *Store) SyncLibraries(ctx context.Context, libs []Library) ([]Library, e
 	return out, nil
 }
 
+// CreateLibrary creates a new panel-managed library (source='panel').
+func (s *Store) CreateLibrary(ctx context.Context, lib Library) (*Library, error) {
+	lib.Name = strings.TrimSpace(lib.Name)
+	if lib.Name == "" {
+		return nil, errors.New("library name must not be empty")
+	}
+	lib.CollectionType = strings.ToLower(strings.TrimSpace(lib.CollectionType))
+	if lib.CollectionType != "movies" && lib.CollectionType != "tvshows" {
+		return nil, fmt.Errorf("invalid collection_type %q: must be movies or tvshows", lib.CollectionType)
+	}
+	lib.Source = LibrarySourcePanel
+	lib.ScanConcurrency = clampScanConcurrency(lib.ScanConcurrency)
+	lib.VFSPaths = cleanVFSPaths(lib.VFSPaths)
+	if lib.ID == "" {
+		lib.ID = NewID()
+	} else {
+		lib.ID = NormalizeID(lib.ID)
+	}
+	if lib.CreatedAt.IsZero() {
+		lib.CreatedAt = time.Now().UTC()
+	}
+
+	pathsJSON, err := json.Marshal(lib.VFSPaths)
+	if err != nil {
+		return nil, fmt.Errorf("marshal library paths: %w", err)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO libraries(id, name, collection_type, vfs_paths_json, source, scan_concurrency, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		lib.ID, lib.Name, lib.CollectionType, string(pathsJSON), lib.Source, lib.ScanConcurrency, formatTime(lib.CreatedAt),
+	); err != nil {
+		return nil, fmt.Errorf("create library %q: %w", lib.Name, err)
+	}
+	return &lib, nil
+}
+
+// UpdateLibrary updates a panel-managed library's name, VFS paths, and scan concurrency.
+// Config-managed libraries cannot be edited (returns ErrConfigLibraryReadOnly), and
+// collection_type is immutable.
+func (s *Store) UpdateLibrary(ctx context.Context, id, name string, vfsPaths []string, scanConcurrency int) (*Library, error) {
+	existing, err := s.GetLibrary(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if existing.Source != LibrarySourcePanel {
+		return nil, ErrConfigLibraryReadOnly
+	}
+
+	if name != "" {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return nil, errors.New("library name must not be empty")
+		}
+		existing.Name = trimmed
+	}
+	if vfsPaths != nil {
+		existing.VFSPaths = cleanVFSPaths(vfsPaths)
+	}
+	if scanConcurrency > 0 {
+		existing.ScanConcurrency = clampScanConcurrency(scanConcurrency)
+	}
+
+	pathsJSON, err := json.Marshal(existing.VFSPaths)
+	if err != nil {
+		return nil, fmt.Errorf("marshal library paths: %w", err)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE libraries
+		SET name = ?, vfs_paths_json = ?, scan_concurrency = ?
+		WHERE id = ? AND source = ?`,
+		existing.Name, string(pathsJSON), existing.ScanConcurrency, existing.ID, LibrarySourcePanel,
+	); err != nil {
+		return nil, fmt.Errorf("update library %s: %w", existing.ID, err)
+	}
+	return existing, nil
+}
+
+// DeleteLibrary deletes a panel-managed library and cascades to its items.
+// Returns ErrConfigLibraryReadOnly when attempting to delete a config-managed library.
+func (s *Store) DeleteLibrary(ctx context.Context, id string) error {
+	existing, err := s.GetLibrary(ctx, id)
+	if err != nil {
+		return err
+	}
+	if existing.Source != LibrarySourcePanel {
+		return ErrConfigLibraryReadOnly
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete library tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM scan_errors WHERE library_id = ?`, existing.ID); err != nil {
+		return fmt.Errorf("delete library scan errors: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM libraries WHERE id = ? AND source = ?`, existing.ID, LibrarySourcePanel); err != nil {
+		return fmt.Errorf("delete library %s: %w", existing.ID, err)
+	}
+	return tx.Commit()
+}
+
 // ListLibraries returns all libraries ordered by creation time and name.
 func (s *Store) ListLibraries(ctx context.Context) ([]Library, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, collection_type, vfs_paths_json, created_at
+		`SELECT id, name, collection_type, vfs_paths_json, source, scan_concurrency, created_at
 		 FROM libraries ORDER BY created_at ASC, name COLLATE NOCASE ASC`,
 	)
 	if err != nil {
@@ -418,7 +704,7 @@ func (s *Store) ListLibraries(ctx context.Context) ([]Library, error) {
 // GetLibrary retrieves a single library by normalized ID.
 func (s *Store) GetLibrary(ctx context.Context, id string) (*Library, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, name, collection_type, vfs_paths_json, created_at FROM libraries WHERE id = ?`,
+		`SELECT id, name, collection_type, vfs_paths_json, source, scan_concurrency, created_at FROM libraries WHERE id = ?`,
 		NormalizeID(id),
 	)
 	return scanLibrary(row)
@@ -427,7 +713,7 @@ func (s *Store) GetLibrary(ctx context.Context, id string) (*Library, error) {
 func scanLibrary(sc rowScanner) (*Library, error) {
 	var lib Library
 	var pathsJSON, createdAt string
-	if err := sc.Scan(&lib.ID, &lib.Name, &lib.CollectionType, &pathsJSON, &createdAt); err != nil {
+	if err := sc.Scan(&lib.ID, &lib.Name, &lib.CollectionType, &pathsJSON, &lib.Source, &lib.ScanConcurrency, &createdAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -439,6 +725,10 @@ func scanLibrary(sc rowScanner) (*Library, error) {
 	if lib.VFSPaths == nil {
 		lib.VFSPaths = []string{}
 	}
+	if lib.Source == "" {
+		lib.Source = LibrarySourceConfig
+	}
+	lib.ScanConcurrency = clampScanConcurrency(lib.ScanConcurrency)
 	lib.CreatedAt = parseTime(createdAt)
 	return &lib, nil
 }
@@ -452,16 +742,18 @@ const itemSelectCols = `
 	i.name, i.original_title, i.sort_name, i.overview, i.year, i.premiere_date,
 	i.season_number, i.episode_number, i.community_rating, i.official_rating,
 	i.tmdb_id, i.imdb_id, i.nfo_hash, i.runtime_ticks, i.vfs_dir,
+	i.locked_fields, i.metadata_source,
 	i.date_created, i.updated_at`
 
 func scanItem(sc rowScanner) (*Item, error) {
 	var it Item
-	var dateCreated, updatedAt string
+	var lockedRaw, dateCreated, updatedAt string
 	if err := sc.Scan(
 		&it.ID, &it.LibraryID, &it.ParentID, &it.SeriesID, &it.SeasonID, &it.Type,
 		&it.Name, &it.OriginalTitle, &it.SortName, &it.Overview, &it.Year, &it.PremiereDate,
 		&it.SeasonNumber, &it.EpisodeNumber, &it.CommunityRating, &it.OfficialRating,
 		&it.TMDBID, &it.IMDBID, &it.NFOHash, &it.RuntimeTicks, &it.VFSDir,
+		&lockedRaw, &it.MetadataSource,
 		&dateCreated, &updatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -469,6 +761,7 @@ func scanItem(sc rowScanner) (*Item, error) {
 		}
 		return nil, err
 	}
+	it.LockedFields = parseLockedFields(lockedRaw)
 	it.DateCreated = parseTime(dateCreated)
 	it.UpdatedAt = parseTime(updatedAt)
 	return &it, nil
@@ -502,14 +795,18 @@ func (s *Store) UpsertItem(ctx context.Context, item Item) error {
 		dateCreatedUpdate = `excluded.date_created`
 	}
 
+	lockedStr := formatLockedFields(item.LockedFields)
+	metaSource := strings.TrimSpace(item.MetadataSource)
+
 	query := fmt.Sprintf(`
 		INSERT INTO items(
 			id, library_id, parent_id, series_id, season_id, type,
 			name, original_title, sort_name, overview, year, premiere_date,
 			season_number, episode_number, community_rating, official_rating,
 			tmdb_id, imdb_id, nfo_hash, runtime_ticks, vfs_dir,
+			locked_fields, metadata_source,
 			date_created, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			library_id=excluded.library_id,
 			parent_id=excluded.parent_id,
@@ -531,6 +828,8 @@ func (s *Store) UpsertItem(ctx context.Context, item Item) error {
 			nfo_hash=excluded.nfo_hash,
 			runtime_ticks=excluded.runtime_ticks,
 			vfs_dir=excluded.vfs_dir,
+			locked_fields=excluded.locked_fields,
+			metadata_source=excluded.metadata_source,
 			date_created=%s,
 			updated_at=excluded.updated_at`, dateCreatedUpdate)
 
@@ -539,9 +838,149 @@ func (s *Store) UpsertItem(ctx context.Context, item Item) error {
 		item.Name, item.OriginalTitle, item.SortName, item.Overview, item.Year, item.PremiereDate,
 		item.SeasonNumber, item.EpisodeNumber, item.CommunityRating, item.OfficialRating,
 		item.TMDBID, item.IMDBID, item.NFOHash, item.RuntimeTicks, item.VFSDir,
+		lockedStr, metaSource,
 		formatTime(item.DateCreated), formatTime(item.UpdatedAt),
 	)
 	return err
+}
+
+// UpdateItemMetadata partially updates an item's metadata fields and manages
+// field locking. Edited fields are automatically merged into locked_fields
+// unless patch.UnlockAll is true or patch.LockedFields is explicitly supplied.
+// Sets metadata_source to "manual" whenever any metadata field is modified.
+func (s *Store) UpdateItemMetadata(ctx context.Context, id string, patch ItemMetadataPatch) (*Item, error) {
+	itemID := NormalizeID(id)
+	if itemID == "" {
+		return nil, ErrNotFound
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin update item metadata tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+itemSelectCols+` FROM items i WHERE i.id = ?`, itemID)
+	item, err := scanItem(row)
+	if err != nil {
+		return nil, err
+	}
+
+	changedFields := make([]string, 0, 8)
+
+	if patch.Name != nil {
+		name := strings.TrimSpace(*patch.Name)
+		if name == "" {
+			return nil, errors.New("item name must not be empty")
+		}
+		item.Name = name
+		if item.SortName == "" {
+			item.SortName = name
+		}
+		changedFields = append(changedFields, "name")
+	}
+	if patch.OriginalTitle != nil {
+		item.OriginalTitle = strings.TrimSpace(*patch.OriginalTitle)
+		changedFields = append(changedFields, "original_title")
+	}
+	if patch.SortName != nil {
+		sortName := strings.TrimSpace(*patch.SortName)
+		if sortName == "" {
+			sortName = item.Name
+		}
+		item.SortName = sortName
+		changedFields = append(changedFields, "sort_name")
+	}
+	if patch.Overview != nil {
+		item.Overview = *patch.Overview
+		changedFields = append(changedFields, "overview")
+	}
+	if patch.Year != nil {
+		item.Year = *patch.Year
+		changedFields = append(changedFields, "year")
+	}
+	if patch.PremiereDate != nil {
+		item.PremiereDate = strings.TrimSpace(*patch.PremiereDate)
+		changedFields = append(changedFields, "premiere_date")
+	}
+	if patch.OfficialRating != nil {
+		item.OfficialRating = strings.TrimSpace(*patch.OfficialRating)
+		changedFields = append(changedFields, "official_rating")
+	}
+	if patch.CommunityRating != nil {
+		item.CommunityRating = *patch.CommunityRating
+		changedFields = append(changedFields, "community_rating")
+	}
+	if patch.SeasonNumber != nil {
+		item.SeasonNumber = *patch.SeasonNumber
+		changedFields = append(changedFields, "season_number")
+	}
+	if patch.EpisodeNumber != nil {
+		item.EpisodeNumber = *patch.EpisodeNumber
+		changedFields = append(changedFields, "episode_number")
+	}
+	if patch.TMDBID != nil {
+		item.TMDBID = strings.TrimSpace(*patch.TMDBID)
+		changedFields = append(changedFields, "tmdb_id")
+	}
+	if patch.IMDBID != nil {
+		item.IMDBID = strings.TrimSpace(*patch.IMDBID)
+		changedFields = append(changedFields, "imdb_id")
+	}
+	if patch.Genres != nil {
+		if err := replaceItemGenresTx(ctx, tx, item.ID, *patch.Genres); err != nil {
+			return nil, fmt.Errorf("update item genres: %w", err)
+		}
+		changedFields = append(changedFields, "genres")
+	}
+
+	switch {
+	case patch.UnlockAll:
+		item.LockedFields = []string{}
+	case patch.LockedFields != nil:
+		item.LockedFields = NormalizeLockedFields(*patch.LockedFields)
+	default:
+		merged := make([]string, 0, len(item.LockedFields)+len(changedFields))
+		merged = append(merged, item.LockedFields...)
+		merged = append(merged, changedFields...)
+		item.LockedFields = NormalizeLockedFields(merged)
+	}
+
+	if len(changedFields) > 0 {
+		item.MetadataSource = "manual"
+	}
+	item.UpdatedAt = time.Now().UTC()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE items SET
+			name = ?,
+			original_title = ?,
+			sort_name = ?,
+			overview = ?,
+			year = ?,
+			premiere_date = ?,
+			season_number = ?,
+			episode_number = ?,
+			community_rating = ?,
+			official_rating = ?,
+			tmdb_id = ?,
+			imdb_id = ?,
+			locked_fields = ?,
+			metadata_source = ?,
+			updated_at = ?
+		WHERE id = ?`,
+		item.Name, item.OriginalTitle, item.SortName, item.Overview, item.Year, item.PremiereDate,
+		item.SeasonNumber, item.EpisodeNumber, item.CommunityRating, item.OfficialRating,
+		item.TMDBID, item.IMDBID, formatLockedFields(item.LockedFields), item.MetadataSource,
+		formatTime(item.UpdatedAt), item.ID,
+	); err != nil {
+		return nil, fmt.Errorf("update item metadata %s: %w", item.ID, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit update item metadata: %w", err)
+	}
+	return item, nil
 }
 
 // GetItem fetches a single item by normalized ID.
@@ -804,12 +1243,74 @@ func (s *Store) ListSubtitles(ctx context.Context, itemID string) ([]Subtitle, e
 	return subs, rows.Err()
 }
 
+// GetSubtitle fetches a single external subtitle by normalized ID.
+func (s *Store) GetSubtitle(ctx context.Context, id string) (*Subtitle, error) {
+	var sub Subtitle
+	var isDefault, isForced int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, item_id, stream_index, vfs_path, format, language, title, is_default, is_forced, fingerprint
+		 FROM subtitles WHERE id = ?`,
+		NormalizeID(id),
+	).Scan(
+		&sub.ID, &sub.ItemID, &sub.StreamIndex, &sub.VFSPath, &sub.Format,
+		&sub.Language, &sub.Title, &isDefault, &isForced, &sub.Fingerprint,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	sub.IsDefault = isDefault != 0
+	sub.IsForced = isForced != 0
+	return &sub, nil
+}
+
+// UpdateSubtitle partially updates an external subtitle's language, title, default, and forced flags.
+func (s *Store) UpdateSubtitle(ctx context.Context, id string, patch SubtitlePatch) (*Subtitle, error) {
+	sub, err := s.GetSubtitle(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if patch.Language != nil {
+		sub.Language = strings.TrimSpace(*patch.Language)
+	}
+	if patch.Title != nil {
+		sub.Title = strings.TrimSpace(*patch.Title)
+	}
+	if patch.IsDefault != nil {
+		sub.IsDefault = *patch.IsDefault
+	}
+	if patch.IsForced != nil {
+		sub.IsForced = *patch.IsForced
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE subtitles
+		SET language = ?, title = ?, is_default = ?, is_forced = ?
+		WHERE id = ?`,
+		sub.Language, sub.Title, boolToInt(sub.IsDefault), boolToInt(sub.IsForced), sub.ID,
+	); err != nil {
+		return nil, fmt.Errorf("update subtitle %s: %w", sub.ID, err)
+	}
+	return sub, nil
+}
+
 // UpsertImage inserts or updates an image keyed by (item_id, image_type, image_index).
+// If an existing image in that slot has is_locked = 1, it is preserved untouched.
 func (s *Store) UpsertImage(ctx context.Context, img Image) error {
+	return s.UpsertImageLocked(ctx, img, false)
+}
+
+// UpsertImageLocked inserts or updates an image keyed by (item_id, image_type, image_index).
+// When force is false and an existing image in that slot has is_locked = 1, the write is skipped.
+// When force is true, the existing row is overwritten unconditionally (including its is_locked flag).
+func (s *Store) UpsertImageLocked(ctx context.Context, img Image, force bool) error {
 	img.ItemID = NormalizeID(img.ItemID)
 	if img.ItemID == "" {
 		return errors.New("image item_id must not be empty")
 	}
+	img.ImageType = strings.TrimSpace(img.ImageType)
 	if img.ID == "" {
 		img.ID = DeterministicID("image", fmt.Sprintf("%s:%s:%d", img.ItemID, strings.ToLower(img.ImageType), img.ImageIndex))
 	} else {
@@ -819,9 +1320,25 @@ func (s *Store) UpsertImage(ctx context.Context, img Image) error {
 		img.Tag = DeterministicID("imagetag", img.SourceType+":"+img.SourceRef)[:16]
 	}
 
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO images(id, item_id, image_type, image_index, tag, source_type, source_ref, local_path, width, height, blur_hash)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	if !force {
+		var existingLocked int
+		err := s.db.QueryRowContext(ctx, `
+			SELECT is_locked FROM images
+			WHERE item_id = ? AND LOWER(image_type) = LOWER(?) AND image_index = ?
+			LIMIT 1`,
+			img.ItemID, img.ImageType, img.ImageIndex,
+		).Scan(&existingLocked)
+		if err == nil && existingLocked != 0 {
+			return nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+
+	query := `
+		INSERT INTO images(id, item_id, image_type, image_index, tag, source_type, source_ref, local_path, width, height, blur_hash, is_locked)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(item_id, image_type, image_index) DO UPDATE SET
 			tag=excluded.tag,
 			source_type=excluded.source_type,
@@ -829,9 +1346,15 @@ func (s *Store) UpsertImage(ctx context.Context, img Image) error {
 			local_path=excluded.local_path,
 			width=excluded.width,
 			height=excluded.height,
-			blur_hash=excluded.blur_hash`,
+			blur_hash=excluded.blur_hash,
+			is_locked=excluded.is_locked`
+	if !force {
+		query += ` WHERE images.is_locked = 0`
+	}
+
+	_, err := s.db.ExecContext(ctx, query,
 		img.ID, img.ItemID, img.ImageType, img.ImageIndex, img.Tag,
-		img.SourceType, img.SourceRef, img.LocalPath, img.Width, img.Height, img.BlurHash,
+		img.SourceType, img.SourceRef, img.LocalPath, img.Width, img.Height, img.BlurHash, boolToInt(img.IsLocked),
 	)
 	return err
 }
@@ -839,7 +1362,7 @@ func (s *Store) UpsertImage(ctx context.Context, img Image) error {
 // GetImage fetches a single image for an item by type (case-insensitive) and index.
 func (s *Store) GetImage(ctx context.Context, itemID, imageType string, index int) (*Image, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, item_id, image_type, image_index, tag, source_type, source_ref, local_path, width, height, blur_hash
+		`SELECT id, item_id, image_type, image_index, tag, source_type, source_ref, local_path, width, height, blur_hash, is_locked
 		 FROM images WHERE item_id = ? AND LOWER(image_type) = LOWER(?) AND image_index = ?`,
 		NormalizeID(itemID), strings.TrimSpace(imageType), index,
 	)
@@ -849,7 +1372,7 @@ func (s *Store) GetImage(ctx context.Context, itemID, imageType string, index in
 // ListImages returns all images for an item ordered by type and index.
 func (s *Store) ListImages(ctx context.Context, itemID string) ([]Image, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, item_id, image_type, image_index, tag, source_type, source_ref, local_path, width, height, blur_hash
+		`SELECT id, item_id, image_type, image_index, tag, source_type, source_ref, local_path, width, height, blur_hash, is_locked
 		 FROM images WHERE item_id = ? ORDER BY image_type ASC, image_index ASC`,
 		NormalizeID(itemID),
 	)
@@ -871,15 +1394,17 @@ func (s *Store) ListImages(ctx context.Context, itemID string) ([]Image, error) 
 
 func scanImage(sc rowScanner) (*Image, error) {
 	var img Image
+	var isLocked int
 	if err := sc.Scan(
 		&img.ID, &img.ItemID, &img.ImageType, &img.ImageIndex, &img.Tag,
-		&img.SourceType, &img.SourceRef, &img.LocalPath, &img.Width, &img.Height, &img.BlurHash,
+		&img.SourceType, &img.SourceRef, &img.LocalPath, &img.Width, &img.Height, &img.BlurHash, &isLocked,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	img.IsLocked = isLocked != 0
 	return &img, nil
 }
 
@@ -896,6 +1421,13 @@ func (s *Store) ReplaceItemGenres(ctx context.Context, itemID string, genreNames
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := replaceItemGenresTx(ctx, tx, itemID, genreNames); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceItemGenresTx(ctx context.Context, tx *sql.Tx, itemID string, genreNames []string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM item_genres WHERE item_id = ?`, itemID); err != nil {
 		return err
 	}
@@ -927,7 +1459,7 @@ func (s *Store) ReplaceItemGenres(ctx context.Context, itemID string, genreNames
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ListItemGenres returns the genres attached to itemID.
@@ -1963,4 +2495,398 @@ func (s *Store) SaveDisplayPreferences(ctx context.Context, userID, client, pref
 		uid, client, prefID, string(raw),
 	)
 	return err
+}
+
+// ---------------------------------------------------------------------------
+// Ignored Paths
+// ---------------------------------------------------------------------------
+
+// ListIgnoredPaths returns all ignored VFS paths ordered by newest first.
+func (s *Store) ListIgnoredPaths(ctx context.Context) ([]IgnoredPath, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT vfs_path, library_id, reason, created_at
+		FROM ignored_paths
+		ORDER BY created_at DESC, vfs_path ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list ignored paths: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]IgnoredPath, 0)
+	for rows.Next() {
+		var p IgnoredPath
+		var createdAt string
+		if err := rows.Scan(&p.VFSPath, &p.LibraryID, &p.Reason, &createdAt); err != nil {
+			return nil, err
+		}
+		p.CreatedAt = parseTime(createdAt)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// UpsertIgnoredPath adds or updates a VFS path in the ignore list.
+func (s *Store) UpsertIgnoredPath(ctx context.Context, p IgnoredPath) error {
+	p.VFSPath = normalizeVFSPath(p.VFSPath)
+	if p.VFSPath == "" {
+		return errors.New("ignored vfs_path must not be empty")
+	}
+	p.LibraryID = NormalizeID(p.LibraryID)
+	p.Reason = strings.TrimSpace(p.Reason)
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now().UTC()
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO ignored_paths(vfs_path, library_id, reason, created_at)
+		VALUES(?, ?, ?, ?)
+		ON CONFLICT(vfs_path) DO UPDATE SET
+			library_id=excluded.library_id,
+			reason=excluded.reason,
+			created_at=excluded.created_at`,
+		p.VFSPath, p.LibraryID, p.Reason, formatTime(p.CreatedAt),
+	)
+	return err
+}
+
+// DeleteIgnoredPath removes a VFS path from the ignore list.
+func (s *Store) DeleteIgnoredPath(ctx context.Context, vfsPath string) error {
+	vfsPath = normalizeVFSPath(vfsPath)
+	if vfsPath == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM ignored_paths WHERE vfs_path = ?`, vfsPath)
+	return err
+}
+
+// IsPathIgnored reports whether vfsPath or any of its ancestor directories is ignored.
+func (s *Store) IsPathIgnored(ctx context.Context, vfsPath string) (bool, error) {
+	vfsPath = normalizeVFSPath(vfsPath)
+	if vfsPath == "" {
+		return false, nil
+	}
+	var exists int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM ignored_paths
+		WHERE vfs_path = ?
+		   OR (vfs_path = '/' AND substr(?, 1, 1) = '/')
+		   OR (vfs_path != '' AND vfs_path != '/' AND substr(?, 1, length(vfs_path) + 1) = vfs_path || '/')
+		LIMIT 1`,
+		vfsPath, vfsPath, vfsPath,
+	).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
+// ListIgnoredPathSet returns a set of all exact ignored VFS paths.
+func (s *Store) ListIgnoredPathSet(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT vfs_path FROM ignored_paths`)
+	if err != nil {
+		return nil, fmt.Errorf("list ignored path set: %w", err)
+	}
+	defer rows.Close()
+
+	set := make(map[string]struct{})
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		set[p] = struct{}{}
+	}
+	return set, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// Scan Errors
+// ---------------------------------------------------------------------------
+
+// ListScanErrors returns recorded scan errors ordered by most recent first,
+// optionally filtered to a single libraryID.
+func (s *Store) ListScanErrors(ctx context.Context, libraryID string) ([]ScanError, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	libraryID = NormalizeID(libraryID)
+	if libraryID != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT vfs_path, library_id, stage, message, last_seen
+			FROM scan_errors
+			WHERE library_id = ?
+			ORDER BY last_seen DESC, vfs_path ASC`,
+			libraryID,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT vfs_path, library_id, stage, message, last_seen
+			FROM scan_errors
+			ORDER BY last_seen DESC, vfs_path ASC`,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list scan errors: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]ScanError, 0)
+	for rows.Next() {
+		var se ScanError
+		var lastSeen string
+		if err := rows.Scan(&se.VFSPath, &se.LibraryID, &se.Stage, &se.Message, &lastSeen); err != nil {
+			return nil, err
+		}
+		se.LastSeen = parseTime(lastSeen)
+		out = append(out, se)
+	}
+	return out, rows.Err()
+}
+
+// UpsertScanError records or updates a scan failure for a VFS path.
+func (s *Store) UpsertScanError(ctx context.Context, se ScanError) error {
+	se.VFSPath = normalizeVFSPath(se.VFSPath)
+	if se.VFSPath == "" {
+		return errors.New("scan error vfs_path must not be empty")
+	}
+	se.LibraryID = NormalizeID(se.LibraryID)
+	se.Stage = strings.TrimSpace(se.Stage)
+	se.Message = strings.TrimSpace(se.Message)
+	if se.LastSeen.IsZero() {
+		se.LastSeen = time.Now().UTC()
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO scan_errors(vfs_path, library_id, stage, message, last_seen)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(vfs_path) DO UPDATE SET
+			library_id=excluded.library_id,
+			stage=excluded.stage,
+			message=excluded.message,
+			last_seen=excluded.last_seen`,
+		se.VFSPath, se.LibraryID, se.Stage, se.Message, formatTime(se.LastSeen),
+	)
+	return err
+}
+
+// DeleteScanError deletes a recorded scan error for a VFS path.
+func (s *Store) DeleteScanError(ctx context.Context, vfsPath string) error {
+	vfsPath = normalizeVFSPath(vfsPath)
+	if vfsPath == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM scan_errors WHERE vfs_path = ?`, vfsPath)
+	return err
+}
+
+// ClearLibraryScanErrors removes all scan errors for libraryID, or all scan
+// errors across every library when libraryID is empty.
+func (s *Store) ClearLibraryScanErrors(ctx context.Context, libraryID string) error {
+	libraryID = NormalizeID(libraryID)
+	if libraryID == "" {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM scan_errors`)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM scan_errors WHERE library_id = ?`, libraryID)
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Admin Control Panel Queries
+// ---------------------------------------------------------------------------
+
+// QueryAdminMedia returns a paginated list of items enriched with image, media
+// file, and subtitle summary columns for the admin media curation table.
+func (s *Store) QueryAdminMedia(ctx context.Context, filter AdminMediaFilter) ([]AdminMediaRow, int, error) {
+	var (
+		where []string
+		args  []any
+	)
+
+	if lid := NormalizeID(filter.LibraryID); lid != "" {
+		where = append(where, `i.library_id = ?`)
+		args = append(args, lid)
+	}
+	if typ := strings.TrimSpace(filter.Type); typ != "" {
+		where = append(where, `LOWER(i.type) = LOWER(?)`)
+		args = append(args, typ)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(filter.Filter)) {
+	case "", "all":
+	case "missing_images":
+		where = append(where, `NOT EXISTS (SELECT 1 FROM images img WHERE img.item_id = i.id AND LOWER(img.image_type) = 'primary')`)
+	case "incomplete":
+		where = append(where, `(TRIM(i.overview) = '' OR (i.type IN ('Movie', 'Series') AND i.year = 0))`)
+	case "locked":
+		where = append(where, `(TRIM(i.locked_fields) != '' OR EXISTS (SELECT 1 FROM images img WHERE img.item_id = i.id AND img.is_locked != 0))`)
+	}
+
+	if q := strings.TrimSpace(filter.Query); q != "" {
+		like := "%" + escapeLike(strings.ToLower(q)) + "%"
+		where = append(where, `(LOWER(i.name) LIKE ? ESCAPE '\' OR LOWER(i.original_title) LIKE ? ESCAPE '\' OR LOWER(i.sort_name) LIKE ? ESCAPE '\' OR LOWER(COALESCE(mf.vfs_path, '')) LIKE ? ESCAPE '\' OR LOWER(i.vfs_dir) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like, like)
+	}
+
+	fromClause := `FROM items i LEFT JOIN media_files mf ON mf.item_id = i.id`
+	whereClause := ""
+	if len(where) > 0 {
+		whereClause = " WHERE " + strings.Join(where, " AND ")
+	}
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) `+fromClause+whereClause, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count admin media: %w", err)
+	}
+	if total == 0 {
+		return []AdminMediaRow{}, 0, nil
+	}
+
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+
+	queryArgs := append([]any(nil), args...)
+	queryArgs = append(queryArgs, limit, offset)
+
+	query := `SELECT ` + itemSelectCols + `,
+		EXISTS (SELECT 1 FROM images img WHERE img.item_id = i.id AND LOWER(img.image_type) = 'primary') AS has_primary,
+		EXISTS (SELECT 1 FROM images img WHERE img.item_id = i.id AND LOWER(img.image_type) = 'backdrop') AS has_backdrop,
+		COALESCE((SELECT img.tag FROM images img WHERE img.item_id = i.id AND LOWER(img.image_type) = 'primary' ORDER BY img.image_index ASC LIMIT 1), '') AS primary_tag,
+		COALESCE(mf.vfs_path, '') AS vfs_path,
+		COALESCE(mf.container, '') AS container,
+		COALESCE(mf.size, 0) AS size,
+		(SELECT COUNT(*) FROM subtitles sub WHERE sub.item_id = i.id) AS subtitle_count
+		` + fromClause + whereClause + `
+		ORDER BY i.sort_name COLLATE NOCASE ASC, i.season_number ASC, i.episode_number ASC, i.id ASC
+		LIMIT ? OFFSET ?`
+
+	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query admin media: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]AdminMediaRow, 0)
+	for rows.Next() {
+		var r AdminMediaRow
+		var lockedRaw, dateCreated, updatedAt string
+		var hasPrimary, hasBackdrop int
+		if err := rows.Scan(
+			&r.ID, &r.LibraryID, &r.ParentID, &r.SeriesID, &r.SeasonID, &r.Type,
+			&r.Name, &r.OriginalTitle, &r.SortName, &r.Overview, &r.Year, &r.PremiereDate,
+			&r.SeasonNumber, &r.EpisodeNumber, &r.CommunityRating, &r.OfficialRating,
+			&r.TMDBID, &r.IMDBID, &r.NFOHash, &r.RuntimeTicks, &r.VFSDir,
+			&lockedRaw, &r.MetadataSource,
+			&dateCreated, &updatedAt,
+			&hasPrimary, &hasBackdrop, &r.PrimaryTag, &r.VFSPath, &r.Container, &r.Size, &r.SubtitleCount,
+		); err != nil {
+			return nil, 0, err
+		}
+		r.LockedFields = parseLockedFields(lockedRaw)
+		r.DateCreated = parseTime(dateCreated)
+		r.UpdatedAt = parseTime(updatedAt)
+		r.HasPrimary = hasPrimary != 0
+		r.HasBackdrop = hasBackdrop != 0
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// GetAdminStats aggregates library item counts, curation problem counts
+// (missing Primary poster and incomplete overview/year on Movies and Series,
+// locked items across all types), scan errors, and ignored paths.
+func (s *Store) GetAdminStats(ctx context.Context) (*AdminStats, error) {
+	var st AdminStats
+
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN type = 'Movie' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'Series' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'Season' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type = 'Episode' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type IN ('Movie', 'Series')
+				AND NOT EXISTS (SELECT 1 FROM images img WHERE img.item_id = items.id AND LOWER(img.image_type) = 'primary')
+				THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN type IN ('Movie', 'Series')
+				AND (TRIM(overview) = '' OR year = 0)
+				THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN TRIM(locked_fields) != ''
+				OR EXISTS (SELECT 1 FROM images img WHERE img.item_id = items.id AND img.is_locked != 0)
+				THEN 1 ELSE 0 END), 0)
+		FROM items`,
+	).Scan(
+		&st.Movies, &st.Series, &st.Seasons, &st.Episodes,
+		&st.MissingImages, &st.IncompleteItems, &st.LockedItems,
+	); err != nil {
+		return nil, fmt.Errorf("query item stats: %w", err)
+	}
+
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_errors`).Scan(&st.ScanErrors); err != nil {
+		return nil, fmt.Errorf("count scan errors: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ignored_paths`).Scan(&st.IgnoredPaths); err != nil {
+		return nil, fmt.Errorf("count ignored paths: %w", err)
+	}
+
+	return &st, nil
+}
+
+// ListAllLocalImagePaths returns all non-empty local cached image paths currently
+// referenced by images or people, for orphan image cache pruning.
+func (s *Store) ListAllLocalImagePaths(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT local_path FROM images WHERE local_path != ''
+		UNION
+		SELECT local_image FROM people WHERE local_image != ''`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list local image paths: %w", err)
+	}
+	defer rows.Close()
+
+	paths := make(map[string]struct{})
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if p != "" {
+			paths[p] = struct{}{}
+		}
+	}
+	return paths, rows.Err()
+}
+
+// GetMediaFileByVFSPathMap returns a map of vfs_path -> item_id for all indexed
+// media files, used to render indexed badges in the read-only VFS browser.
+func (s *Store) GetMediaFileByVFSPathMap(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT vfs_path, item_id FROM media_files`)
+	if err != nil {
+		return nil, fmt.Errorf("list media files by vfs path: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]string)
+	for rows.Next() {
+		var vfsPath, itemID string
+		if err := rows.Scan(&vfsPath, &itemID); err != nil {
+			return nil, err
+		}
+		out[vfsPath] = itemID
+	}
+	return out, rows.Err()
 }
