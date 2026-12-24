@@ -1,0 +1,16 @@
+{
+  "name": "@jellyfin-vue/tauri-packaging",
+  "private": true,
+  "scripts": {
+    "build": "pnpm gen-icon && tauri build",
+    "clean": "git clean -fxd",
+    "gen-icon": "tauri icon ../../packages/frontend/public/icon.svg",
+    "start": "pnpm gen-icon && tauri dev"
+  },
+  "dependencies": {
+    "@jellyfin-vue/tauri-runtime": "workspace:*"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.11.4"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@jellyfin-vue/shared",
+  "description": "Shared code between Jellyfin Vue packages",
+  "type": "module",
+  "exports": {
+    "./*": "./src/universal/*.ts",
+    "./node/*": "./src/node/*.ts"
+  },
+  "scripts": {
+    "check:types": "vue-tsc",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "lint:inspect": "eslint-config-inspector",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@vue/shared": "catalog:runtime",
+    "dompurify": "3.4.12",
+    "marked": "18.0.7"
+  },
+  "devDependencies": {
+    "@jellyfin-vue/configs": "workspace:*",
+    "yaml": "2.9.0"
+  }
+}
