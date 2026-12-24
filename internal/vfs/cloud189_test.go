@@ -619,7 +619,7 @@ var reqId = "REQ-MOCK-789";
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"uuid":       "https://e.dlife.cn/qr/mock-uuid-1",
-				"encodeuuid": "ENC-UUID-1",
+				"encodeuuid": "https%3A%2F%2Fe.dlife.cn%2Fqr%2Fmock-uuid-1",
 				"encryuuid":  "ENCRY-UUID-1",
 			})
 		case "/api/logbox/oauth2/qrcodeLoginState.do":
@@ -684,14 +684,57 @@ var reqId = "REQ-MOCK-789";
 		t.Fatalf("unexpected OAuthResult: %+v", res)
 	}
 	output := out.String()
-	if !strings.Contains(output, "/api/logbox/oauth2/image.do?uuid=ENC-UUID-1&REQID=REQ-MOCK-789") {
-		t.Fatalf("expected QR Image URL in output:\n%s", output)
+	qrIdx := strings.IndexAny(output, "█▀▄")
+	if qrIdx == -1 || !strings.Contains(output, "█") || !strings.Contains(output, "▀") || !strings.Contains(output, "▄") {
+		t.Fatalf("expected rendered terminal Unicode QR blocks in output:\n%s", output)
 	}
-	if !strings.Contains(output, "https://e.dlife.cn/qr/mock-uuid-1") {
+	wantImageURL := "/api/logbox/oauth2/image.do?uuid=https%3A%2F%2Fe.dlife.cn%2Fqr%2Fmock-uuid-1&REQID=REQ-MOCK-789"
+	imgIdx := strings.Index(output, wantImageURL)
+	if imgIdx == -1 {
+		t.Fatalf("expected single-encoded QR Image URL %q in output:\n%s", wantImageURL, output)
+	}
+	if strings.Contains(output, "%253A") {
+		t.Fatalf("unexpected double-URL-encoded uuid (%%253A) in output:\n%s", output)
+	}
+	if qrIdx >= imgIdx {
+		t.Fatalf("expected terminal QR code to be printed before QR Image URL (qrIdx=%d, imgIdx=%d)", qrIdx, imgIdx)
+	}
+	scanIdx := strings.Index(output, "https://e.dlife.cn/qr/mock-uuid-1")
+	if scanIdx == -1 {
 		t.Fatalf("expected QR Scan Link in output:\n%s", output)
+	}
+	if qrIdx >= scanIdx {
+		t.Fatalf("expected terminal QR code to be printed before QR Scan Link (qrIdx=%d, scanIdx=%d)", qrIdx, scanIdx)
 	}
 	if !strings.Contains(output, "QR code scanned!") {
 		t.Fatalf("expected scanned notice in output:\n%s", output)
+	}
+}
+
+func TestBuildCloud189QRImageURL(t *testing.T) {
+	const (
+		authBase = "https://open.e.189.cn"
+		rawUUID  = "https://e.dlife.cn/qr/abc?x=1&y=2"
+		encUUID  = "https%3A%2F%2Fe.dlife.cn%2Fqr%2Ffallback"
+		reqID    = "REQ-123"
+	)
+
+	got := buildCloud189QRImageURL(authBase, rawUUID, encUUID, reqID)
+	want := "https://open.e.189.cn/api/logbox/oauth2/image.do?uuid=https%3A%2F%2Fe.dlife.cn%2Fqr%2Fabc%3Fx%3D1%26y%3D2&REQID=REQ-123"
+	if got != want {
+		t.Fatalf("buildCloud189QRImageURL(uuid) = %q, want %q", got, want)
+	}
+	if strings.Contains(got, "%253A") {
+		t.Fatalf("unexpected double-encoding in %q", got)
+	}
+
+	gotFallback := buildCloud189QRImageURL(authBase, "", encUUID, reqID)
+	wantFallback := "https://open.e.189.cn/api/logbox/oauth2/image.do?uuid=https%3A%2F%2Fe.dlife.cn%2Fqr%2Ffallback&REQID=REQ-123"
+	if gotFallback != wantFallback {
+		t.Fatalf("buildCloud189QRImageURL(fallback) = %q, want %q", gotFallback, wantFallback)
+	}
+	if strings.Contains(gotFallback, "%253A") {
+		t.Fatalf("unexpected double-encoding in fallback %q", gotFallback)
 	}
 }
 

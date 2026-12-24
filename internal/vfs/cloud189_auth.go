@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/skip2/go-qrcode"
 )
 
 const (
@@ -60,7 +62,7 @@ type cloud189QRStateResp struct {
 // Auth189QRCode executes the Tianyi Cloud Drive PC QR code login flow matching OpenList 189pc:
 //  1. Fetch login session parameters (lt, paramId, reqId) from unifyLoginForPC.action
 //  2. Request QR login UUID from getUUID.do
-//  3. Print QR image URL and scan link to opts.Out
+//  3. Render terminal QR code and print QR image URL and scan link to opts.Out
 //  4. Poll qrcodeLoginState.do until confirmed, expired, or canceled
 //  5. Exchange redirectUrl at getSessionForPC.action for accessToken + refreshToken
 func Auth189QRCode(ctx context.Context, opts Cloud189AuthOptions) (*OAuthResult, error) {
@@ -128,18 +130,16 @@ func Auth189QRCode(ctx context.Context, opts Cloud189AuthOptions) (*OAuthResult,
 		return nil, err
 	}
 
-	// Step 3: Display QR image URL and raw scan payload clearly on Out.
-	imageUUID := qrInfo.EncodeUUID
-	if imageUUID == "" {
-		imageUUID = qrInfo.UUID
-	}
-	qrImageURL := fmt.Sprintf("%s/api/logbox/oauth2/image.do?uuid=%s&REQID=%s",
-		authBase, url.QueryEscape(imageUUID), url.QueryEscape(baseParams.ReqID))
+	// Step 3: Render terminal QR code and display QR image URL and raw scan payload on Out.
+	qrImageURL := buildCloud189QRImageURL(authBase, qrInfo.UUID, qrInfo.EncodeUUID, baseParams.ReqID)
 
 	fmt.Fprintln(out, "Tianyi Cloud Drive (189pc) QR Code Login:")
+	if q, err := qrcode.New(qrInfo.UUID, qrcode.Medium); err == nil {
+		fmt.Fprint(out, q.ToSmallString(false))
+	}
 	fmt.Fprintf(out, "  QR Image URL : %s\n", qrImageURL)
 	fmt.Fprintf(out, "  QR Scan Link : %s\n", qrInfo.UUID)
-	fmt.Fprintln(out, "Open the QR Image URL (or scan the link as a QR code) with the Tianyi Cloud Drive mobile app and confirm login...")
+	fmt.Fprintln(out, "Scan the QR code above (or open the QR Image URL) with the Tianyi Cloud Drive mobile app and confirm login...")
 
 	// Step 4: Poll qrcodeLoginState.do until confirmed.
 	redirectURL, err := pollCloud189QRState(authCtx, client, authBase, baseParams, qrInfo, pollInterval, out)
@@ -374,4 +374,15 @@ func exchangeCloud189RedirectURL(ctx context.Context, client *http.Client, apiBa
 // formatCloud189QRDate matches OpenList 189pc formatDate ("YYYY-MM-DDHH:mm:ss.SSS").
 func formatCloud189QRDate(t time.Time) string {
 	return t.Format("2006-01-0215:04:05.000")
+}
+
+// buildCloud189QRImageURL builds the QR image URL using a single URL-encoding of uuid.
+// getUUID.do returns encodeuuid already URL-encoded, so it is used raw only as a fallback when uuid is empty.
+func buildCloud189QRImageURL(authBase, uuid, encodeUUID, reqID string) string {
+	encodedUUID := url.QueryEscape(uuid)
+	if uuid == "" {
+		encodedUUID = encodeUUID
+	}
+	return fmt.Sprintf("%s/api/logbox/oauth2/image.do?uuid=%s&REQID=%s",
+		authBase, encodedUUID, url.QueryEscape(reqID))
 }
